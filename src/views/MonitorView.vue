@@ -5,7 +5,7 @@
                 round
                 secondary
                 size="small"
-                @click="router.push('/playlist')"
+                @click="goBack"
             >
                 <template #icon>
                     <AppIcon name="back" :size="16" />
@@ -111,19 +111,19 @@
 </template>
 
 <script setup lang="ts">
-import { useRouter } from 'vue-router'
 import { ref } from 'vue'
 import LibraryIssuesModal from '../components/monitor/LibraryIssuesModal.vue'
 import { NAlert, NButton, NEmpty } from 'naive-ui'
 import AppIcon from '../components/common/AppIcon.vue'
 import { useMonitorPage } from '../composables/useMonitorPage'
+import { useMusicNavigation } from '../composables/useMusicNavigation'
 import LibraryStatusCard from '../components/monitor/LibraryStatusCard.vue'
 import MonitorCard from '../components/monitor/MonitorCard.vue'
 import MonitorSongsPanel from '../components/monitor/MonitorSongsPanel.vue'
 import MonitorHistoryModal from '../components/monitor/MonitorHistoryModal.vue'
 import MonitorEditorModal from '../components/monitor/MonitorEditorModal.vue'
 import MonitorLinkModal from '../components/monitor/MonitorLinkModal.vue'
-const router = useRouter()
+const { goBack } = useMusicNavigation('/playlist')
 const showIssues = ref(false)
 const {
     library,

@@ -88,7 +88,7 @@
 
             <template v-if="tab === 'songs'">
                 <n-alert
-                    v-if="songPage.error.value"
+                    v-if="songPage.error.value && !songPage.loaded.value"
                     type="error"
                     title="获取歌手歌曲失败"
                 >
@@ -103,26 +103,26 @@
                 >
                     <n-spin />
                 </div>
-                <SearchResultList
-                    v-if="songPage.items.value.length"
+                <SongList
+                    v-if="songPage.loaded.value"
                     :songs="songPage.items.value"
                     v-model:selectedIds="selectedIds"
+                    :has-more="songPage.hasMore.value"
+                    :loading-more="songPage.loading.value"
+                    :page-error="songPage.error.value"
+                    :selecting-all="songPage.selectingAll.value"
+                    :load-and-select-all="songPage.loadAndSelectAll"
+                    @load-more="songPage.loadMore"
                     @download="downloadSingle"
                     @click-artist="openRelatedArtist"
                     @click-album="openSongAlbum"
-                />
-                <n-empty
-                    v-else-if="songPage.loaded.value && !songPage.error.value"
-                    description="暂无可用歌曲"
-                />
-                <LoadMoreButton
-                    v-if="songPage.hasMore.value"
-                    :loading="songPage.loading.value"
-                    :disabled="songPage.loading.value"
-                    @click="songPage.loadMore"
-                />
+                >
+                    <template #empty>
+                        <n-empty description="暂无可用歌曲" />
+                    </template>
+                </SongList>
                 <BatchDownloadBar
-                    v-if="selectedIds.length"
+                    v-if="selectedIds.length && !songPage.selectingAll.value"
                     :selected-count="selectedIds.length"
                     @batch-download="downloadSelected"
                 />
@@ -168,14 +168,15 @@
 import { ref, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { NAlert, NButton, NEmpty, NSpin } from 'naive-ui'
-import type { ArtistInfo, AlbumInfo, SongInfo } from '../types'
+import type { ArtistInfo, AlbumInfo } from '../types'
 import { fetchArtistSongs, fetchArtistAlbums } from '../api/musicApi'
 import { usePagedList } from '../composables/usePagedList'
+import { useTrackCollection } from '../composables/useTrackCollection'
 import { useDownloadActions } from '../composables/useDownloadActions'
-import SearchResultList from '../components/search/SearchResultList.vue'
+import SongList from '../components/music/SongList.vue'
 import AlbumSearchResult from '../components/search/AlbumSearchResult.vue'
-import BatchDownloadBar from '../components/search/BatchDownloadBar.vue'
-import LoadMoreButton from '../components/search/LoadMoreButton.vue'
+import BatchDownloadBar from '../components/music/BatchDownloadBar.vue'
+import LoadMoreButton from '../components/music/LoadMoreButton.vue'
 import AppIcon from '../components/common/AppIcon.vue'
 import { useMusicNavigation } from '../composables/useMusicNavigation'
 
@@ -186,9 +187,9 @@ const query = { ...route.query }
 const platform = typeof query.platform === 'string' ? query.platform : ''
 const artist = ref<ArtistInfo | null>(null)
 const tab = ref<'songs' | 'albums'>('songs')
-const selectedIds = ref<string[]>([])
 const routeError = ref('')
-const songPage = usePagedList<SongInfo>((song) => song.mid)
+const songPage = useTrackCollection()
+const { selectedIds } = songPage
 const albumPage = usePagedList<AlbumInfo>((album) => album.id)
 const { downloadSingle, batchDownload } = useDownloadActions()
 let albumsStarted = false
@@ -215,14 +216,7 @@ onMounted(() => {
         songCount: count('songs'),
         albumCount: count('albums'),
     }
-    void songPage.start(async (page) => {
-        const result = await fetchArtistSongs(platform, id, page)
-        return {
-            items: result.songs,
-            total: result.total,
-            hasMore: result.has_more,
-        }
-    })
+    void songPage.start((page) => fetchArtistSongs(platform, id, page))
 })
 
 function showAlbums() {
@@ -241,11 +235,8 @@ function showAlbums() {
 }
 
 function downloadSelected() {
-    batchDownload(
-        songPage.items.value.filter((song) =>
-            selectedIds.value.includes(song.mid),
-        ),
-    )
+    const selected = new Set(selectedIds.value)
+    batchDownload(songPage.items.value.filter((song) => selected.has(song.mid)))
 }
 </script>
 

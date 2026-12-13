@@ -11,7 +11,12 @@
             v-if="!isNativeRuntime()"
             type="button"
             class="monitor-entry-card"
-            @click="router.push('/playlist/monitors')"
+            @click="
+                router.push({
+                    path: '/playlist/monitors',
+                    state: { musicReturnTo: '/playlist' },
+                })
+            "
         >
             <span class="monitor-entry-icon">
                 <AppIcon name="radar" :size="20" />

@@ -408,7 +408,7 @@ import { usePlayerStore } from '../stores/playerStore'
 import { getMusicEntityId } from '../utils/music'
 import AppIcon from '../components/common/AppIcon.vue'
 import LyricStage from '../components/player/LyricStage.vue'
-import ArtistNames from '../components/search/ArtistNames.vue'
+import ArtistNames from '../components/music/ArtistNames.vue'
 
 const router = useRouter()
 const player = usePlayerStore()

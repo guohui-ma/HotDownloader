@@ -178,7 +178,7 @@
 
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
-import { useRouter, useRoute } from 'vue-router'
+import { useRouter, useRoute, type RouteLocationRaw } from 'vue-router'
 import { NAlert, NButton, useNotification } from 'naive-ui'
 import { useCloseGuard } from '../composables/useCloseGuard'
 import { useNarrowLayout } from '../composables/useNarrowLayout'
@@ -261,6 +261,21 @@ function cycleThemeMode() {
     setThemeMode(next)
 }
 
+let playlistLocation: RouteLocationRaw = '/playlist'
+watch(
+    () => route.fullPath,
+    () => {
+        if (route.path !== '/playlist') return
+        const source = window.history.state?.musicReturnTo
+        playlistLocation = {
+            path: route.path,
+            query: { ...route.query },
+            hash: route.hash,
+            state: typeof source === 'string' ? { musicReturnTo: source } : {},
+        }
+    },
+    { immediate: true },
+)
 // 保存各路由页面的滚动位置，实现独立滚动记录
 const mainContentRef = ref<HTMLElement | null>(null)
 const scrollPositions = createViewScrollCache()
@@ -362,7 +377,7 @@ const navItems: { label: string; key: string; icon: AppIconName }[] = [
 
 function handleMenuClick(key: string) {
     if (key !== route.path) {
-        router.push(key)
+        router.push(key === '/playlist' ? playlistLocation : key)
     }
 }
 </script>

@@ -63,8 +63,8 @@
 <script setup lang="ts">
 import { NButton, NEmpty } from 'naive-ui'
 import type { AlbumInfo, ArtistReference } from '../../types'
-import LoadMoreButton from './LoadMoreButton.vue'
-import ArtistNames from './ArtistNames.vue'
+import LoadMoreButton from '../music/LoadMoreButton.vue'
+import ArtistNames from '../music/ArtistNames.vue'
 import AppIcon from '../common/AppIcon.vue'
 
 defineProps<{

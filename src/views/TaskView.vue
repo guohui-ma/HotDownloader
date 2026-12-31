@@ -33,6 +33,80 @@
 
         <!-- 批量操作栏：按当前标签页显示可用的一键操作 -->
         <div v-if="showToolbar && !focusedId" class="task-toolbar">
+            <div v-if="tabCounts.total" class="task-stats task-toolbar-hint">
+                <span
+                    >全部记录已完成 {{ tabCounts.completed }} 首 ·
+                    {{ formatFileSize(taskStore.stats.completedBytes) }}</span
+                >
+                <template v-if="tabCounts.downloading || tabCounts.waiting">
+                    <span v-if="taskStore.queueStatus.paused">队列已暂停</span>
+                    <span v-else-if="taskStore.connectionStatus !== 'connected'"
+                        >等待同步</span
+                    >
+                    <template v-else>
+                        <span
+                            >总速度
+                            {{
+                                formatSpeed(taskStore.stats.speed) || '—'
+                            }}</span
+                        >
+                        <span v-if="taskStore.stats.unknownSizes"
+                            >已知待传
+                            {{
+                                formatFileSize(taskStore.stats.remainingBytes)
+                            }}，另有
+                            {{ taskStore.stats.unknownSizes }} 首大小未知</span
+                        >
+                        <span v-else
+                            >待传
+                            {{
+                                formatFileSize(taskStore.stats.remainingBytes)
+                            }}</span
+                        >
+                        <span v-if="queueEta">预计还需 {{ queueEta }}</span>
+                    </template>
+                </template>
+            </div>
+            <div class="task-filters">
+                <n-input
+                    v-model:value="keyword"
+                    type="text"
+                    size="small"
+                    clearable
+                    class="task-search"
+                    placeholder="搜索歌曲、歌手、专辑或文件名"
+                />
+                <n-select
+                    v-model:value="platform"
+                    size="small"
+                    clearable
+                    placeholder="音源"
+                    :options="platformOptions"
+                />
+                <n-select
+                    v-model:value="quality"
+                    size="small"
+                    clearable
+                    placeholder="音质"
+                    :options="qualityOptions"
+                />
+                <n-select
+                    v-if="activeTab === 'all' || activeTab === 'error'"
+                    v-model:value="errorKind"
+                    size="small"
+                    clearable
+                    placeholder="失败原因"
+                    :options="errorOptions"
+                />
+                <template v-if="hasFilters">
+                    <span class="task-toolbar-hint" role="status"
+                        >匹配 {{ filteredTasks.length }} 项</span
+                    >
+                    <n-button size="small" @click="resetFilters"
+                        >重置筛选</n-button
+                    >
+                </template>
+            </div>
             <n-button
                 size="small"
                 round
@@ -46,7 +120,7 @@
                 {{ taskStore.queueStatus.paused ? '恢复队列' : '暂停队列' }}
             </n-button>
             <n-popconfirm
-                v-if="unfinishedTaskCount > 0"
+                v-if="!hasFilters && unfinishedTaskCount > 0"
                 @positive-click="handleCancelQueue"
             >
                 <template #trigger
@@ -63,7 +137,9 @@
                 停止当前批量提交，并取消全部等待、下载、处理、暂停及中断任务；保留磁盘文件。队列保持暂停。
             </n-popconfirm>
             <n-popconfirm
-                v-if="activeTab !== 'all' && filteredTasks.length"
+                v-if="
+                    !hasFilters && activeTab !== 'all' && filteredTasks.length
+                "
                 @positive-click="handleClearStatus"
             >
                 <template #trigger
@@ -81,8 +157,8 @@
             </n-popconfirm>
             <n-button
                 v-if="
-                    (activeTab === 'error' && tabCounts.error > 0) ||
-                    (activeTab === 'interrupted' && tabCounts.interrupted > 0)
+                    (activeTab === 'error' || activeTab === 'interrupted') &&
+                    filteredTasks.length
                 "
                 size="small"
                 round
@@ -93,14 +169,14 @@
             >
                 {{
                     activeTab === 'interrupted'
-                        ? '恢复全部中断任务'
-                        : '全部重试'
+                        ? hasFilters
+                            ? '恢复匹配任务'
+                            : '恢复全部中断任务'
+                        : hasFilters
+                          ? '重试匹配任务'
+                          : '全部重试'
                 }}
-                （{{
-                    activeTab === 'interrupted'
-                        ? tabCounts.interrupted
-                        : tabCounts.error
-                }}）
+                （{{ filteredTasks.length }}）
             </n-button>
             <span
                 v-if="activeTab === 'error' || activeTab === 'interrupted'"
@@ -110,7 +186,7 @@
             </span>
 
             <n-popconfirm
-                v-if="canClearCompleted"
+                v-if="!hasFilters && canClearCompleted"
                 :style="{ maxWidth: 'calc(100vw - 32px)' }"
                 @positive-click="handleClearCompleted"
             >
@@ -137,7 +213,7 @@
             </n-popconfirm>
 
             <n-popconfirm
-                v-if="canClearAll"
+                v-if="!hasFilters && canClearAll"
                 :style="{ maxWidth: 'calc(100vw - 32px)' }"
                 @positive-click="handleClearAll"
             >
@@ -186,6 +262,8 @@
 
         <TaskBatchActions
             :selectedCount="selectedRowKeys.length"
+            :waiting-count="selectedWaiting.length"
+            @prioritize="prioritize(selectedWaiting)"
             @clear="handleBatchClear"
             @pause="handleSelected('pause')"
             @resume="handleSelected('resume')"
@@ -196,10 +274,15 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { formatFileSize, formatRemaining, formatSpeed } from '../utils/format'
 import { filterTasks, taskFocusId } from '../utils/taskFocus'
+import { PLATFORMS } from '../config/platforms'
+import { errorLabels } from '../components/task/TaskRowActions'
 import { openFileLocation } from '../api/fileApi'
 import {
     NPagination,
+    NSelect,
+    NInput,
     NAlert,
     NButton,
     NPopconfirm,
@@ -225,10 +308,9 @@ const notification = useNotification()
 const route = useRoute()
 const router = useRouter()
 const focusedId = computed(() => taskFocusId(route.path, route.query.taskId))
-const focusedTask = computed(() =>
-    taskStore.tasks.find((task) => task.id === focusedId.value),
-)
+const focusedTask = computed(() => taskStore.getTask(focusedId.value))
 function clearFocus() {
+    resetFilters()
     activeTab.value = 'all'
     const query = { ...route.query }
     delete query.taskId
@@ -237,6 +319,43 @@ function clearFocus() {
 
 const activeTab = ref('all')
 const selectedRowKeys = ref<string[]>([])
+const selectedWaiting = computed(() =>
+    selectedRowKeys.value.filter(
+        (id) => taskStore.getTask(id)?.status === 'waiting',
+    ),
+)
+const keyword = ref('')
+const platform = ref<string | null>(null)
+const quality = ref<string | null>(null)
+const errorKind = ref<string | null>(null)
+const platformOptions = PLATFORMS.map(({ key, label }) => ({
+    value: key,
+    label,
+}))
+const qualityOptions = computed(() =>
+    Array.from(
+        new Set(taskStore.tasks.map((task) => task.quality).filter(Boolean)),
+        (value) => ({ label: value, value }),
+    ),
+)
+const errorOptions = Object.entries(errorLabels).map(([value, label]) => ({
+    value,
+    label: label || '其他错误',
+}))
+const hasFilters = computed(
+    () =>
+        !!(
+            keyword.value.trim() ||
+            platform.value ||
+            quality.value ||
+            errorKind.value
+        ),
+)
+function resetFilters() {
+    keyword.value = ''
+    platform.value = quality.value = errorKind.value = null
+}
+
 const retryingAll = ref(false)
 const clearing = ref(false)
 const deleteFileForCompleted = ref(false)
@@ -245,36 +364,26 @@ const deleteFileForAll = ref(false)
 const page = ref(1)
 const pageSize = ref(50)
 
-const tabCounts = computed(() => {
-    const counts = {
-        total: 0,
-        waiting: 0,
-        downloading: 0,
-        paused: 0,
-        completed: 0,
-        interrupted: 0,
-        error: 0,
-    }
-    for (const task of taskStore.tasks) {
-        counts.total++
-        if (task.status === 'waiting') counts.waiting++
-        else if (task.status === 'downloading') counts.downloading++
-        else if (task.status === 'paused') counts.paused++
-        else if (task.status === 'completed') counts.completed++
-        else if (task.status === 'interrupted') counts.interrupted++
-        else if (task.status === 'error') counts.error++
-    }
-    return counts
+const tabCounts = computed(() => taskStore.counts)
+const queueEta = computed(() => {
+    const { remainingBytes, unknownSizes, speed } = taskStore.stats
+    return unknownSizes ? '' : formatRemaining(remainingBytes, speed)
 })
-
-const filteredTasks = computed(() =>
-    filterTasks(taskStore.tasks, activeTab.value, focusedId.value),
-)
+const filteredTasks = computed(() => {
+    if (focusedId.value) return focusedTask.value ? [focusedTask.value] : []
+    return filterTasks(taskStore.tasks, activeTab.value, '', {
+        keyword: keyword.value,
+        platform: platform.value,
+        quality: quality.value,
+        errorKind: errorKind.value,
+    })
+})
 watch(
-    focusedId,
+    [focusedId, activeTab, keyword, platform, quality, errorKind],
     () => {
         page.value = 1
         selectedRowKeys.value = []
+        deleteFileForCompleted.value = deleteFileForAll.value = false
     },
     { immediate: true },
 )
@@ -284,17 +393,11 @@ const pagedTasks = computed(() => {
     return filteredTasks.value.slice(start, start + pageSize.value)
 })
 
-const ACTIVE_STATUSES: string[] = [
-    'waiting',
-    'downloading',
-    'paused',
-    'processing',
-]
-const activeTaskCount = computed(
-    () =>
-        taskStore.tasks.filter((t) => ACTIVE_STATUSES.includes(t.status))
-            .length,
-)
+/** 进行中的任务（清空全部历史时会被取消） */
+const activeTaskCount = computed(() => {
+    const { waiting, downloading, paused, processing } = tabCounts.value
+    return waiting + downloading + paused + processing
+})
 const unfinishedTaskCount = computed(
     () => activeTaskCount.value + tabCounts.value.interrupted,
 )
@@ -313,6 +416,7 @@ const showToolbar = computed(
     () =>
         tabCounts.value.total > 0 ||
         taskStore.queueStatus.paused ||
+        hasFilters.value ||
         (activeTab.value === 'error' && tabCounts.value.error > 0) ||
         (activeTab.value === 'interrupted' &&
             tabCounts.value.interrupted > 0) ||
@@ -374,13 +478,10 @@ async function handleSelected(action: 'pause' | 'resume') {
             action === 'pause'
                 ? ['waiting', 'downloading']
                 : ['paused', 'interrupted']
-        const taskIds = taskStore.tasks
-            .filter(
-                (task) =>
-                    selectedRowKeys.value.includes(task.id) &&
-                    statuses.includes(task.status),
-            )
-            .map((task) => task.id)
+        const taskIds = selectedRowKeys.value.filter((id) => {
+            const task = taskStore.getTask(id)
+            return task && statuses.includes(task.status)
+        })
         const result = await taskStore.controlTasks({ action, taskIds })
         selectedRowKeys.value = []
         if (result.failed) throw new Error(result.errors.join('；'))
@@ -392,10 +493,52 @@ async function handleSelected(action: 'pause' | 'resume') {
     }
 }
 
-watch(activeTab, () => {
+watch(activeTab, (tab) => {
     page.value = 1
+    if (tab !== 'error' && tab !== 'all') errorKind.value = null
 })
 
+// 保留跨页选择，任务状态或音质变化后剔除不再匹配的条目。
+watch(filteredTasks, (tasks) => {
+    if (!selectedRowKeys.value.length) return
+    const visible = new Set(tasks.map((task) => task.id))
+    selectedRowKeys.value = selectedRowKeys.value.filter((id) =>
+        visible.has(id),
+    )
+})
+
+async function prioritize(taskIds: string[]) {
+    if (!taskIds.length) return
+    try {
+        const result = await taskStore.controlTasks({
+            action: 'prioritize',
+            taskIds,
+        })
+        if (result.succeeded) {
+            const moved = new Set(taskIds)
+            selectedRowKeys.value = selectedRowKeys.value.filter(
+                (id) => !moved.has(id),
+            )
+        }
+        notification[result.failed ? 'warning' : 'success']({
+            title: '优先下载',
+            description: [
+                result.succeeded
+                    ? `已将 ${result.succeeded} 个任务移到等待队列前列，现有下载继续进行。`
+                    : '',
+                ...result.errors,
+            ].join(' '),
+            duration: 3000,
+        })
+    } catch (error) {
+        notification.error({
+            title: '调整下载顺序失败',
+            description: String(error),
+        })
+    }
+}
+
+// 任务被删除或筛选结果变少时，纠正越界页码，避免停留在空白页
 watch(
     () => filteredTasks.value.length,
     (len) => {
@@ -411,6 +554,8 @@ async function handleAction(
 ) {
     try {
         switch (action) {
+            case 'prioritize':
+                return prioritize([taskId])
             case 'cancel':
                 await taskStore.cancelTask(taskId, extra?.deleteFile === true)
                 break
@@ -418,10 +563,8 @@ async function handleAction(
                 await taskStore.pauseTask(taskId)
                 break
             case 'resume':
-                if (
-                    taskStore.tasks.find((task) => task.id === taskId)
-                        ?.status === 'interrupted'
-                ) {
+                // 中断任务恢复会重新读取当前下载设置；先完成待写入的设置变更。
+                if (taskStore.getTask(taskId)?.status === 'interrupted') {
                     await settingsStore.flushSettings()
                 }
                 await taskStore.resumeTask(taskId)
@@ -440,7 +583,7 @@ async function handleAction(
                 break
             }
             case 'open-location': {
-                const task = taskStore.tasks.find((t) => t.id === taskId)
+                const task = taskStore.getTask(taskId)
                 if (task?.filePath) {
                     try {
                         await openFileLocation(task.filePath)
@@ -491,7 +634,7 @@ async function handleRetryAll() {
     if (retryingAll.value) return
     const targetStatus =
         activeTab.value === 'interrupted' ? 'interrupted' : 'error'
-    const ids = taskStore.tasks
+    const ids = filteredTasks.value
         .filter((task) => task.status === targetStatus)
         .map((t) => t.id)
     if (ids.length === 0) return
@@ -624,6 +767,33 @@ async function handleClearAll() {
     box-shadow: var(--shadow-sm);
 }
 
+.task-stats {
+    display: flex;
+    flex: 1 0 100%;
+    gap: 4px 16px;
+    flex-wrap: wrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.task-filters {
+    display: flex;
+    flex: 1 0 100%;
+    min-width: 0;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.task-filters .task-search {
+    flex: 2 1 240px;
+    min-width: 0;
+}
+
+.task-filters .n-select {
+    flex: 1 1 112px;
+    min-width: 0;
+}
+
 .task-toolbar-hint {
     font-size: 12px;
     color: var(--color-text-secondary);
@@ -642,6 +812,19 @@ async function handleClearAll() {
 @media (max-width: 767px) {
     .task-page-header h1 {
         font-size: 22px;
+    }
+
+    .task-filters .task-search {
+        flex-basis: 100%;
+    }
+
+    .task-filters .n-select {
+        flex-basis: 120px;
+    }
+
+    .task-filters :deep(.n-base-selection),
+    .task-filters :deep(.n-input-wrapper) {
+        min-height: 36px;
     }
 
     .task-toolbar {

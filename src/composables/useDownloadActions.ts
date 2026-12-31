@@ -1,6 +1,10 @@
 import { h, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { useDialog, useNotification, NButton } from 'naive-ui'
+import { useDialog, useNotification, NButton, NCheckbox } from 'naive-ui'
+import {
+    createDownloadSubmission,
+    type DuplicateChoice,
+} from '../utils/batchSubmission'
 import type { Quality, SongInfo, QualityItem, DuplicateAction } from '../types'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useTaskStore } from '../stores/taskStore'
@@ -48,20 +52,46 @@ export function useDownloadActions() {
     function askDuplicateAction(
         songTitle: string,
         signal?: AbortSignal,
-    ): Promise<DuplicateAction> {
+    ): Promise<DuplicateChoice> {
+        const applyToRest = ref(false)
         return new Promise((resolve) => {
             let settled = false
-            const finish = (choice: DuplicateAction) => {
+            const finish = (choice: DuplicateAction, explicit = true) => {
                 if (settled) return
                 settled = true
                 signal?.removeEventListener('abort', abort)
-                resolve(choice)
+                resolve({
+                    action: choice,
+                    applyToRest: explicit && !!signal && applyToRest.value,
+                })
                 d.destroy()
             }
-            const abort = () => finish('cancel')
+            const abort = () => finish('cancel', false)
             const d = dialog.create({
                 title: '文件已存在',
-                content: `歌曲“${songTitle}”在下载目录中已存在同名文件，请选择处理方式：`,
+                content: () =>
+                    h('div', [
+                        h(
+                            'div',
+                            { style: { overflowWrap: 'anywhere' } },
+                            `歌曲“${songTitle}”已下载或存在同名文件。`,
+                        ),
+                        signal
+                            ? h(
+                                  NCheckbox,
+                                  {
+                                      style: { marginTop: '12px' },
+                                      checked: applyToRest.value,
+                                      'onUpdate:checked': (
+                                          checked: boolean,
+                                      ) => {
+                                          applyToRest.value = checked
+                                      },
+                                  },
+                                  () => '将此选择应用到本次批量下载的后续冲突',
+                              )
+                            : null,
+                    ]),
                 action: () => [
                     h(
                         NButton,
@@ -93,10 +123,12 @@ export function useDownloadActions() {
                                 finish('cancel')
                             },
                         },
-                        { default: () => '取消' },
+                        { default: () => (signal ? '跳过' : '取消') },
                     ),
                 ],
-                onClose: () => finish('cancel'),
+                onClose: abort,
+                onMaskClick: abort,
+                onEsc: abort,
             })
             signal?.addEventListener('abort', abort, { once: true })
             if (signal?.aborted) abort()
@@ -106,15 +138,13 @@ export function useDownloadActions() {
     async function submitSong(
         song: SongInfo,
         quality: string,
-        signal?: AbortSignal,
     ): Promise<'created' | 'error' | 'cancelled'> {
-        if (signal?.aborted) return 'cancelled'
         let result = await taskStore.createTask(song, quality)
         if (result.outcome === 'needs_confirmation') {
-            // Rust 发现实际路径冲突后才弹窗；选择结果交回同一命令重新校验。
-            if (signal?.aborted) return 'cancelled'
-            const choice = await askDuplicateAction(result.song_title, signal)
-            if (signal?.aborted || choice === 'cancel') return 'cancelled'
+            const { action: choice } = await askDuplicateAction(
+                result.song_title,
+            )
+            if (choice === 'cancel') return 'cancelled'
             result = await taskStore.createTask(song, quality, choice)
         }
         if (result.outcome === 'cancelled') {
@@ -185,28 +215,33 @@ export function useDownloadActions() {
                 }
             }
             await settingsStore.flushSettings()
-            let errors = 0
-            await taskStore.runSubmission(
-                songs.slice(),
-                async (song, signal) => {
-                    const outcome = await submitSong(song, quality, signal)
-                    if (outcome === 'error') {
-                        errors++
-                    }
-                },
+            const batches: SongInfo[][] = []
+            for (let i = 0; i < songs.length; i += 20) {
+                batches.push(songs.slice(i, i + 20))
+            }
+            const { submit, summary } = createDownloadSubmission(
+                quality,
+                taskStore.createBatch,
+                askDuplicateAction,
             )
-            if (taskStore.batchSubmission.processed < songs.length) {
-                notification.info({
-                    title: '已停止后续提交',
-                    description: `已处理 ${taskStore.batchSubmission.processed}/${songs.length} 首，已入队任务可在任务页暂停或取消。`,
-                })
-            }
-            if (errors > 0) {
-                notification.warning({
-                    title: '批量下载',
-                    description: `${errors} 首歌曲无可用音质，已标记为错误`,
-                })
-            }
+            await taskStore.runSubmission(
+                batches,
+                submit,
+                (batch) => batch.length,
+            )
+            const { created, existing, skipped, failures } = summary
+            const stopped =
+                created + existing + skipped + failures.length < songs.length
+            notification[failures.length ? 'warning' : 'info']({
+                title: stopped ? '已停止后续提交' : '批量提交完成',
+                description: [
+                    `新增 ${created} 首，已有任务 ${existing} 首，跳过 ${skipped} 首，失败 ${failures.length} 首`,
+                    ...failures.slice(0, 3),
+                ]
+                    .join('。')
+                    .slice(0, 350),
+                duration: 4500,
+            })
             if (settingsStore.settings.jumpToTask) {
                 router.push('/task')
             }
@@ -221,17 +256,20 @@ export function useDownloadActions() {
 
     async function retryTask(taskId: string): Promise<void> {
         try {
-            const task = taskStore.tasks.find((task) => task.id === taskId)
-            if (!task?.availableQualities?.length)
-                throw new Error('任务缺少音质信息，请重新添加下载')
-            let quality: string
-            try {
-                quality = await askQuality(
-                    task.availableQualities,
-                    '选择重试音质',
-                )
-            } catch {
-                return
+            const task = taskStore.getTask(taskId)
+            if (!task) throw new Error('任务不存在')
+            let quality: string | undefined
+            if (!task.audioCheckpoint) {
+                if (!task.availableQualities?.length)
+                    throw new Error('任务缺少音质信息，请重新添加下载')
+                try {
+                    quality = await askQuality(
+                        task.availableQualities,
+                        '选择重试音质',
+                    )
+                } catch {
+                    return
+                }
             }
             await settingsStore.flushSettings()
             // 错误重试由 Rust 决定计数、续传和降级；中断任务使用独立的 resume 命令。
@@ -251,18 +289,25 @@ export function useDownloadActions() {
 
     async function retryTasksWithQuality(taskIds: string[]) {
         const union = new Map<string, QualityItem>()
-        for (const task of taskStore.tasks.filter((task) =>
-            taskIds.includes(task.id),
-        )) {
-            for (const quality of task.availableQualities ?? [])
+        let needsQuality = false
+        for (const id of taskIds) {
+            const task = taskStore.getTask(id)
+            if (task?.audioCheckpoint) continue
+            needsQuality = true
+            for (const quality of task?.availableQualities ?? [])
                 union.set(quality.quality, quality)
         }
-        if (!union.size) throw new Error('任务缺少音质信息，请重新添加下载')
-        let quality: string
-        try {
-            quality = await askQuality([...union.values()], '选择批量重试音质')
-        } catch {
-            return
+        let quality: string | undefined
+        if (needsQuality) {
+            if (!union.size) throw new Error('任务缺少音质信息，请重新添加下载')
+            try {
+                quality = await askQuality(
+                    [...union.values()],
+                    '选择批量重试音质',
+                )
+            } catch {
+                return
+            }
         }
         await settingsStore.flushSettings()
         return taskStore.retryTasks(taskIds, quality)

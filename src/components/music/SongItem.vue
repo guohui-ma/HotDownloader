@@ -130,7 +130,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NCheckbox, NButton } from 'naive-ui'
 import type { ArtistReference, SongInfo } from '../../types'
@@ -146,6 +146,7 @@ const player = usePlayerStore()
 
 const props = defineProps<{
     song: SongInfo
+    playbackQueue: readonly SongInfo[]
     selected: boolean
     selectionDisabled?: boolean
 }>()
@@ -161,17 +162,17 @@ const isCurrentSong = computed(() => player.isCurrent(props.song))
 
 function handlePreviewCover() {
     if (!isCurrentSong.value || player.status !== 'playing') {
-        void player.play(props.song)
+        void player.play(props.song, props.playbackQueue)
     }
     void router.push('/player')
 }
 
 function handlePreviewAction() {
     if (isCurrentSong.value && player.status === 'playing') {
-        void player.play(props.song)
+        void player.play(props.song, props.playbackQueue)
         return
     }
-    void player.play(props.song)
+    void player.play(props.song, props.playbackQueue)
     void router.push('/player')
 }
 
@@ -210,36 +211,28 @@ function isHighQuality(quality: string): boolean {
 const coverUrl = ref<string>('')
 const coverLoading = ref(false)
 
-async function loadCoverIfNeeded() {
-    if (props.song.coverUrl) {
-        coverUrl.value = props.song.coverUrl
-        return
-    }
-    if (props.song.platform !== 'kuwo' || !props.song.id) return
-    const expectedId = props.song.id
-    coverLoading.value = true
-    try {
-        const url = await fetchCover('kuwo', expectedId)
-        if (props.song.id === expectedId) {
-            coverUrl.value = url
-        }
-    } catch {
-        // 加载失败保持占位
-    } finally {
-        coverLoading.value = false
-    }
-}
-
-onMounted(() => {
-    loadCoverIfNeeded()
-})
-
+// 区块离开视口或歌曲切换时，丢弃之前的异步封面响应。
 watch(
-    () => props.song.id,
-    () => {
-        coverUrl.value = props.song.coverUrl
-        loadCoverIfNeeded()
+    () => props.song,
+    async (song, _, onCleanup) => {
+        coverUrl.value = song.coverUrl || ''
+        coverLoading.value = false
+        if (coverUrl.value || song.platform !== 'kuwo' || !song.id) return
+        let active = true
+        onCleanup(() => {
+            active = false
+        })
+        coverLoading.value = true
+        try {
+            const url = await fetchCover(song.platform, song.id)
+            if (active) coverUrl.value = url
+        } catch {
+            // 加载失败保持占位。
+        } finally {
+            if (active) coverLoading.value = false
+        }
     },
+    { immediate: true },
 )
 </script>
 

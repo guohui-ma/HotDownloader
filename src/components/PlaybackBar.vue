@@ -10,13 +10,13 @@
 
         <div class="mini-player-row">
             <!-- 封面与歌曲信息：点击进入独立全屏播放页面 -->
-            <button
-                type="button"
-                class="track-trigger"
-                aria-label="打开全屏播放页面"
-                @click="openPlayerPage"
-            >
-                <div class="mini-cover-wrap">
+            <div class="track-trigger">
+                <button
+                    type="button"
+                    class="mini-cover-btn"
+                    aria-label="打开全屏播放页面"
+                    @click="openPlayerPage"
+                >
                     <img
                         v-if="displayCoverUrl"
                         :src="displayCoverUrl"
@@ -26,19 +26,69 @@
                     <div v-else class="mini-cover mini-cover-fallback">
                         <AppIcon name="disc" :size="20" />
                     </div>
-                </div>
+                </button>
                 <div class="track-info">
-                    <div class="track-title" :title="player.song.title">
+                    <button
+                        type="button"
+                        class="track-title-btn"
+                        :title="player.song.title"
+                        @click="openPlayerPage"
+                    >
                         {{ player.song.title }}
-                    </div>
+                    </button>
                     <div class="track-subtitle">
-                        <span class="subtitle-text">{{ subtitleText }}</span>
-                        <span v-if="player.source" class="quality-pill">
-                            {{ player.source.quality }}
+                        <span
+                            v-if="player.error"
+                            class="player-error"
+                            role="alert"
+                        >
+                            <n-popover
+                                trigger="click"
+                                placement="top-start"
+                                style="
+                                    max-width: min(360px, calc(100vw - 32px));
+                                    max-height: 50vh;
+                                    overflow: auto;
+                                    overflow-wrap: anywhere;
+                                    white-space: pre-wrap;
+                                "
+                            >
+                                <template #trigger>
+                                    <button
+                                        type="button"
+                                        class="player-error-button"
+                                    >
+                                        {{ player.error }}
+                                    </button>
+                                </template>
+                                {{ player.error }}
+                            </n-popover>
                         </span>
+                        <template v-else>
+                            <span class="subtitle-text">{{
+                                subtitleText
+                            }}</span>
+                            <span v-if="player.source" class="quality-pill">
+                                {{ player.source.quality }}
+                            </span>
+                            <span class="player-status" role="status">
+                                <template
+                                    v-if="
+                                        player.status === 'loading' ||
+                                        player.buffering
+                                    "
+                                >
+                                    {{
+                                        player.source
+                                            ? '正在缓冲…'
+                                            : '正在获取试听链接…'
+                                    }}
+                                </template>
+                            </span>
+                        </template>
                     </div>
                 </div>
-            </button>
+            </div>
 
             <!-- 桌面端内联进度条 -->
             <div class="desktop-seek">
@@ -93,6 +143,26 @@
                 </label>
 
                 <button
+                    v-if="player.queue.length > 1"
+                    type="button"
+                    class="icon-btn queue-step-btn"
+                    aria-label="上一首"
+                    title="上一首"
+                    :disabled="player.queueIndex <= 0"
+                    @click="player.changeTrack(-1)"
+                >
+                    <svg
+                        width="17"
+                        height="17"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                        aria-hidden="true"
+                    >
+                        <path d="M5 5h2v14H5zm14 0L8 12l11 7z" />
+                    </svg>
+                </button>
+
+                <button
                     type="button"
                     class="play-circle-btn"
                     :disabled="player.status === 'loading'"
@@ -110,6 +180,50 @@
                         :name="player.status === 'playing' ? 'pause' : 'play'"
                         :size="18"
                     />
+                </button>
+
+                <button
+                    v-if="player.queue.length > 1"
+                    type="button"
+                    class="icon-btn queue-step-btn"
+                    aria-label="下一首"
+                    title="下一首"
+                    :disabled="player.queueIndex >= player.queue.length - 1"
+                    @click="player.changeTrack(1)"
+                >
+                    <svg
+                        width="17"
+                        height="17"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                        aria-hidden="true"
+                    >
+                        <path d="M17 5h2v14h-2zM5 5l11 7-11 7z" />
+                    </svg>
+                </button>
+
+                <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="播放列表"
+                    aria-haspopup="dialog"
+                    title="播放列表"
+                    @click="showQueue = true"
+                >
+                    <svg
+                        width="17"
+                        height="17"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        aria-hidden="true"
+                    >
+                        <path
+                            d="M4 6h16M4 12h16M4 18h10"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                        />
+                    </svg>
                 </button>
 
                 <button
@@ -134,21 +248,39 @@
             </div>
         </div>
 
-        <p v-if="player.error" class="player-error" role="alert">
-            {{ player.error }}
-        </p>
-        <p
-            v-else-if="player.status === 'loading' || player.buffering"
-            class="player-status"
-            role="status"
+        <n-modal
+            v-model:show="showQueue"
+            preset="card"
+            class="playback-queue"
+            style="width: min(420px, calc(100vw - 32px))"
+            :title="`播放列表（${player.queueIndex + 1}/${player.queue.length}）`"
+            aria-label="播放列表"
+            @after-enter="scrollToCurrentTrack"
         >
-            {{ player.source ? '正在缓冲…' : '正在获取试听链接…' }}
-        </p>
+            <ol ref="queueList" class="queue-list" tabindex="0">
+                <li v-for="(song, index) in player.queue" :key="index">
+                    <button
+                        type="button"
+                        class="queue-track-button"
+                        :aria-current="
+                            index === player.queueIndex ? 'true' : undefined
+                        "
+                        @click="player.playTrackAt(index)"
+                    >
+                        <span>{{ song.title }}</span>
+                        <span v-if="song.artist" class="queue-track-artist">
+                            {{ song.artist }}
+                        </span>
+                    </button>
+                </li>
+            </ol>
+        </n-modal>
     </section>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { NModal, NPopover } from 'naive-ui'
+import { computed, ref, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { fetchCover } from '../api/musicApi'
 import { useLyricStore } from '../stores/lyricStore'
@@ -158,9 +290,18 @@ import AppIcon from './common/AppIcon.vue'
 const router = useRouter()
 const player = usePlayerStore()
 const lyricStore = useLyricStore()
+const showQueue = ref(false)
+const queueList = useTemplateRef<HTMLOListElement>('queueList')
 const lastNonZeroVolume = ref(0.8)
 const fetchedCoverUrl = ref('')
 let coverRequestId = 0
+
+watch(
+    () => player.queue.length,
+    (length) => {
+        if (length === 0) showQueue.value = false
+    },
+)
 
 watch(
     () => player.song,
@@ -210,7 +351,13 @@ const playButtonLabel = computed(() =>
 )
 
 function openPlayerPage() {
-    void router.push('/player')
+    void router?.push('/player')
+}
+
+function scrollToCurrentTrack() {
+    queueList.value
+        ?.querySelector('[aria-current="true"]')
+        ?.scrollIntoView({ block: 'nearest' })
 }
 
 function sliderBackground(percent: number) {
@@ -280,21 +427,17 @@ function formatTime(value: number): string {
     display: flex;
     align-items: center;
     gap: 12px;
-    border: none;
-    background: transparent;
-    padding: 2px 4px 2px 0;
-    margin: 0;
-    color: inherit;
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-    border-radius: 10px;
 }
 
-.mini-cover-wrap {
+.mini-cover-btn {
     width: 44px;
     height: 44px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    border-radius: 10px;
     flex-shrink: 0;
+    cursor: pointer;
 }
 
 .mini-cover {
@@ -318,30 +461,68 @@ function formatTime(value: number): string {
     min-width: 0;
 }
 
-.track-title {
+.track-title-btn {
+    display: block;
+    max-width: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    font: inherit;
     font-size: 14px;
     font-weight: 600;
+    text-align: left;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--color-text);
+    cursor: pointer;
 }
 
 .track-subtitle {
     display: flex;
     align-items: center;
     gap: 6px;
+    height: 1.5em;
+    line-height: 1.5;
     margin-top: 2px;
     font-size: 12px;
     color: var(--color-text-secondary);
     min-width: 0;
 }
 
-.subtitle-text {
-    min-width: 0;
+.subtitle-text,
+.player-status,
+.player-error-button {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.subtitle-text {
+    min-width: 0;
+}
+
+.player-status {
+    flex-shrink: 0;
+    max-width: 100%;
+}
+
+.player-error {
+    min-width: 0;
+    color: #ef4444;
+}
+
+.player-error-button {
+    display: block;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    text-decoration: underline;
+    cursor: pointer;
 }
 
 .quality-pill {
@@ -408,7 +589,7 @@ function formatTime(value: number): string {
 .mini-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
 }
 
@@ -437,9 +618,14 @@ function formatTime(value: number): string {
         color 0.18s ease;
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
     background: var(--bg-surface-subtle);
     color: var(--color-text);
+}
+
+.icon-btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
 }
 
 .play-circle-btn {
@@ -487,19 +673,63 @@ function formatTime(value: number): string {
     }
 }
 
-.player-error,
-.player-status {
-    margin: 6px 0 0;
-    font-size: 12px;
+:global(.playback-queue) {
+    max-height: calc(
+        100vh - 32px - var(--safe-area-top) - var(--safe-area-bottom)
+    );
+    max-height: calc(
+        100dvh - 32px - var(--safe-area-top) - var(--safe-area-bottom)
+    );
+}
+
+:global(.playback-queue > .n-card-content) {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.queue-list {
+    min-height: 0;
+    max-height: 55vh;
+    margin: 0;
+    padding: 0 8px 0 3em;
+    overflow-y: auto;
+}
+
+.queue-track-button {
+    display: block;
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
     overflow-wrap: anywhere;
+    cursor: pointer;
 }
 
-.player-status {
+.queue-track-button:hover,
+.queue-track-button[aria-current='true'] {
+    background: var(--bg-content);
+}
+
+.queue-track-button:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+}
+
+.queue-track-button[aria-current='true'] {
+    color: var(--color-primary);
+    font-weight: 600;
+}
+
+.queue-track-artist {
+    display: block;
+    font-size: 12px;
     color: var(--color-text-secondary);
-}
-
-.player-error {
-    color: #ef4444;
+    font-weight: 400;
 }
 
 @media (max-width: 920px) {
@@ -514,12 +744,18 @@ function formatTime(value: number): string {
             calc(14px + var(--safe-area-left));
     }
 
-    .desktop-seek {
+    :global(.playback-queue > .n-card-header),
+    :global(.playback-queue > .n-card-content) {
+        padding-inline: 12px;
+    }
+
+    .desktop-seek,
+    .queue-step-btn {
         display: none;
     }
 
     .mini-actions {
-        gap: 4px;
+        gap: 2px;
     }
 }
 </style>

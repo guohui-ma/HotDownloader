@@ -30,8 +30,8 @@ import { h, ref, onMounted, computed } from 'vue'
 import { NDataTable, NTag, NProgress, NSpace, NEllipsis } from 'naive-ui'
 import type { DataTableColumn, DataTableRowKey, TagProps } from 'naive-ui'
 import type { TaskRecord } from '../../types'
-import { formatSpeed } from '../../utils/format'
-import { renderActions } from './TaskRowActions'
+import { taskTransferText } from '../../utils/format'
+import { renderActions, taskErrorText } from './TaskRowActions'
 import type { TaskAction, TaskActionExtra } from './TaskRowActions'
 import MobileTaskList from './MobileTaskList.vue'
 import AppIcon from '../common/AppIcon.vue'
@@ -76,7 +76,9 @@ function handleCheckedRowKeys(keys: DataTableRowKey[]) {
  */
 function renderProgress(row: TaskRecord) {
     const percent =
-        row.fileSize > 0 ? Math.round((row.downloaded / row.fileSize) * 100) : 0
+        row.fileSize > 0
+            ? Math.min(100, Math.round((row.downloaded / row.fileSize) * 100))
+            : 0
 
     if (row.status === 'completed' || row.status === 'processing') {
         return h('span', { class: 'progress-done' }, '100%')
@@ -91,7 +93,11 @@ function renderProgress(row: TaskRecord) {
     }
 
     if (row.status === 'error') {
-        return h('span', { class: 'progress-note is-error' }, row.errorMsg || '')
+        return h(
+            'span',
+            { class: 'progress-note is-error' },
+            taskErrorText(row),
+        )
     }
 
     if (row.status === 'waiting') {
@@ -107,8 +113,9 @@ function renderProgress(row: TaskRecord) {
         }),
     ]
 
-    if (row.speed && row.speed > 0) {
-        children.push(h('div', { class: 'task-speed' }, formatSpeed(row.speed)))
+    const transfer = taskTransferText(row)
+    if (transfer) {
+        children.push(h('div', { class: 'task-speed' }, transfer))
     }
 
     return h('div', null, children)

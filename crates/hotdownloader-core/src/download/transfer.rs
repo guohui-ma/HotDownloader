@@ -16,7 +16,7 @@ static DOWNLOAD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn download_client() -> &'static reqwest::Client {
     DOWNLOAD_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        crate::http::client_builder()
             .user_agent("HotDownloader/1.0")
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(300))
@@ -124,6 +124,7 @@ pub async fn write_response_stream<W: Write + Send>(
         // 读取网络数据期间也响应取消，不让移除任务长期等待读取超时。
         let chunk_result = tokio::select! {
             _ = controller.cancel_token.cancelled() => return StreamOutcome::Canceled,
+            _ = controller.paused() => return StreamOutcome::Paused,
             chunk = stream.next() => chunk,
         };
         let chunk = match chunk_result {
@@ -300,8 +301,21 @@ mod tests {
 
     impl DownloadProgressSink for RecordingProgressSink {
         fn progress(&self, _task_id: &str, _downloaded: u64, _total: u64, _speed: u64) {}
-        fn file_complete(&self, _task_id: &str) {}
-        fn completed(&self, _task_id: &str, _final_path: &str, _saf_folder_uri: Option<String>) {}
+        fn file_complete(
+            &self,
+            _task_id: &str,
+            _checkpoint: Option<&crate::task::contract::AudioCheckpoint>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn completed(
+            &self,
+            _task_id: &str,
+            _final_path: &str,
+            _saf_folder_uri: Option<String>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
         fn error(&self, _task_id: &str, message: &str) {
             self.errors.lock().unwrap().push(message.to_string());
         }

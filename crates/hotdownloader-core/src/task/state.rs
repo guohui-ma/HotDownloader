@@ -1,8 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::contract::{TaskRecord, TaskStatus};
+use super::contract::{AudioCheckpoint, TaskErrorKind, TaskRecord, TaskStatus};
 
 /// 任务记录的持久化端口。实现可以是 Tauri Store 或普通 JSON 文件。
 pub trait TaskRepository: Send + Sync {
@@ -16,12 +17,87 @@ pub trait TaskEventSink: Send + Sync {
     fn removed(&self, task_id: &str);
 }
 
+/// Windows 默认文件系统上，大小写或分隔符不同的拼写可能指向同一文件。
+/// 仅用于占用检查，保存路径和展示名称始终保留原文。
+fn path_key(path: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        path.replace('/', "\\").to_lowercase().into()
+    }
+    #[cfg(not(windows))]
+    {
+        path.into()
+    }
+}
+
+/// JSON 仍按插入顺序保存。索引只在内存中维护，与记录共用同一把锁。
+#[derive(Default)]
+struct TaskTable {
+    rows: Vec<TaskRecord>,
+    by_id: HashMap<String, usize>,
+    by_path: HashMap<String, HashSet<String>>,
+}
+
+impl TaskTable {
+    fn new(rows: Vec<TaskRecord>) -> Self {
+        let mut table = Self {
+            rows,
+            ..Self::default()
+        };
+        for index in 0..table.rows.len() {
+            table.add_index(index);
+        }
+        table
+    }
+
+    fn reserved(task: &TaskRecord) -> Option<&str> {
+        task.save_path
+            .as_deref()
+            .filter(|_| task.status != TaskStatus::Completed)
+    }
+
+    fn add_index(&mut self, index: usize) {
+        let row = &self.rows[index];
+        self.by_id.insert(row.id.clone(), index);
+        if let Some(path) = Self::reserved(row) {
+            self.by_path
+                .entry(path_key(path).into_owned())
+                .or_default()
+                .insert(row.id.clone());
+        }
+    }
+
+    fn release_path(&mut self, old: &TaskRecord) {
+        if let Some(path) = Self::reserved(old) {
+            let key = path_key(path);
+            if let Some(ids) = self.by_path.get_mut(key.as_ref()) {
+                ids.remove(&old.id);
+                if ids.is_empty() {
+                    self.by_path.remove(key.as_ref());
+                }
+            }
+        }
+    }
+
+    fn refresh_path(&mut self, index: usize, old: &TaskRecord) {
+        if Self::reserved(old) != Self::reserved(&self.rows[index]) {
+            self.release_path(old);
+            if let Some(path) = Self::reserved(&self.rows[index]) {
+                self.by_path
+                    .entry(path_key(path).into_owned())
+                    .or_default()
+                    .insert(old.id.clone());
+            }
+        }
+    }
+}
+
 /// Rust 持有任务记录和状态流转；前端通过快照及事件维护只读投影。
 /// 所有持久化写入集中在这里，避免窗口关闭后任务状态丢失。
 pub struct TaskState {
     repository: Arc<dyn TaskRepository>,
     events: Arc<dyn TaskEventSink>,
-    tasks: Mutex<Vec<TaskRecord>>,
+    tasks: Mutex<TaskTable>,
     // 串行化创建、重试和删除，防止并发任务抢占同一个下载路径。
     pub creation_lock: AsyncMutex<()>,
 }
@@ -37,6 +113,9 @@ impl TaskState {
         // 用户显式恢复时，服务会核对磁盘上的续传位置并重建下载器上下文。
         let mut changed = false;
         for task in &mut tasks {
+            if task.status == TaskStatus::Error && task.error_kind.is_none() {
+                task.error_kind = task.error_msg.as_deref().map(TaskErrorKind::classify);
+            }
             if matches!(
                 task.status,
                 TaskStatus::Waiting
@@ -47,7 +126,8 @@ impl TaskState {
                 task.status = TaskStatus::Interrupted;
                 task.error_msg = None;
                 task.speed = None;
-                task.downloaded = 0;
+                task.downloaded = task.audio_checkpoint.as_ref().map_or(0, |audio| audio.size);
+                task.error_kind = None;
                 changed = true;
             }
         }
@@ -61,52 +141,106 @@ impl TaskState {
         Ok(Self {
             repository,
             events,
-            tasks: Mutex::new(tasks),
+            tasks: Mutex::new(TaskTable::new(tasks)),
             creation_lock: AsyncMutex::new(()),
         })
     }
 
     pub fn list(&self) -> Vec<TaskRecord> {
-        self.tasks.lock().unwrap().clone()
+        self.tasks.lock().unwrap().rows.clone()
     }
 
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
+        let table = self.tasks.lock().unwrap();
+        table.by_id.get(id).map(|&i| table.rows[i].clone())
+    }
+
+    pub(super) fn ids_in(&self, statuses: &[TaskStatus]) -> Vec<String> {
         self.tasks
             .lock()
             .unwrap()
+            .rows
             .iter()
-            .find(|t| t.id == id)
-            .cloned()
+            .filter(|row| statuses.contains(&row.status))
+            .map(|row| row.id.clone())
+            .collect()
+    }
+
+    pub(super) fn has_active_duplicate(&self, task: &TaskRecord) -> bool {
+        use super::identity::RecordingIdentity;
+        let identity = RecordingIdentity::from(task);
+        self.tasks.lock().unwrap().rows.iter().any(|other| {
+            other.id != task.id
+                && !matches!(other.status, TaskStatus::Completed | TaskStatus::Error)
+                && identity.matches(RecordingIdentity::from(other))
+        })
     }
 
     pub fn path_reserved(&self, path: &str) -> bool {
         self.path_reserved_except(path, "")
     }
 
+    pub(super) fn path_reserved_in_batch(&self, path: &str, pending: &[TaskRecord]) -> bool {
+        if self.path_reserved(path) {
+            return true;
+        }
+        let key = path_key(path);
+        pending
+            .iter()
+            .filter_map(TaskTable::reserved)
+            .any(|saved| path_key(saved) == key)
+    }
+
     pub fn path_reserved_except(&self, path: &str, except_id: &str) -> bool {
-        // 磁盘文件尚未出现时，排队中的任务也已经占用了目标路径。
-        self.tasks.lock().unwrap().iter().any(|task| {
-            task.id != except_id
-                && task.status != TaskStatus::Completed
-                && task.save_path.as_deref() == Some(path)
-        })
+        self.tasks
+            .lock()
+            .unwrap()
+            .by_path
+            .get(path_key(path).as_ref())
+            .is_some_and(|ids| ids.iter().any(|id| id != except_id))
     }
 
     pub fn insert(&self, task: TaskRecord) -> Result<(), String> {
-        let mut tasks = self.tasks.lock().unwrap();
-        if tasks.iter().any(|t| t.id == task.id) {
+        self.insert_many(&[task])
+    }
+
+    pub fn insert_many(&self, records: &[TaskRecord]) -> Result<(), String> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut table = self.tasks.lock().unwrap();
+        let ids: std::collections::HashSet<_> = records.iter().map(|t| &t.id).collect();
+        if ids.len() != records.len() || ids.iter().any(|id| table.by_id.contains_key(*id)) {
             return Err("任务 ID 已存在".into());
         }
-        tasks.push(task.clone());
-        // 先写盘再广播：前端收到事件时，重新加载得到的必须是同一份状态。
-        // 写盘失败则回滚内存，避免出现只能在当前窗口看到的“幽灵任务”。
-        if let Err(e) = self.persist(&tasks) {
-            tasks.pop();
+        let tasks = &mut table.rows;
+        let old_len = tasks.len();
+        tasks.extend_from_slice(records);
+        if let Err(e) = self.persist(tasks) {
+            tasks.truncate(old_len);
             return Err(e);
         }
-        self.events.updated(task);
-        drop(tasks);
+        for index in old_len..table.rows.len() {
+            table.add_index(index);
+        }
+        for task in records {
+            self.events.updated(task.clone());
+        }
         Ok(())
+    }
+
+    /// 仅复制匹配的历史记录，文件系统查询在释放任务锁后进行。
+    pub(super) fn matching(&self, song: &super::contract::SongInput) -> Vec<TaskRecord> {
+        use super::identity::RecordingIdentity;
+        let identity = RecordingIdentity::from(song);
+        self.tasks
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|task| RecordingIdentity::from(*task).matches(identity))
+            .cloned()
+            .collect()
     }
 
     pub fn update(
@@ -115,34 +249,40 @@ impl TaskState {
         persist: bool,
         change: impl FnOnce(&mut TaskRecord),
     ) -> Result<TaskRecord, String> {
-        let mut tasks = self.tasks.lock().unwrap();
-        let index = tasks.iter().position(|t| t.id == id).ok_or("任务不存在")?;
+        let mut table = self.tasks.lock().unwrap();
+        let index = *table.by_id.get(id).ok_or("任务不存在")?;
+        let tasks = &mut table.rows;
         let old = tasks[index].clone();
         change(&mut tasks[index]);
+        if tasks[index].id != old.id {
+            tasks[index] = old;
+            return Err("不能修改任务 ID".into());
+        }
+        if tasks[index].status != TaskStatus::Error {
+            tasks[index].error_kind = None;
+        } else if tasks[index].error_msg != old.error_msg || tasks[index].error_kind.is_none() {
+            tasks[index].error_kind = tasks[index]
+                .error_msg
+                .as_deref()
+                .map(TaskErrorKind::classify);
+        }
         if persist {
             // 稳定的状态变化必须落盘；高频进度则由调用方选择只更新内存。
-            if let Err(e) = self.persist(&tasks) {
+            if let Err(e) = self.persist(tasks) {
                 tasks[index] = old;
                 return Err(e);
             }
         }
         let task = tasks[index].clone();
+        table.refresh_path(index, &old);
         self.events.updated(task.clone());
-        drop(tasks);
         Ok(task)
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let mut tasks = self.tasks.lock().unwrap();
-        let index = tasks.iter().position(|t| t.id == id).ok_or("任务不存在")?;
-        let old = tasks.remove(index);
-        // 删除失败时恢复原位置，任务列表与磁盘保持一致。
-        if let Err(e) = self.persist(&tasks) {
-            tasks.insert(index, old);
-            return Err(e);
+        if self.remove_many(&[id.to_owned()])? == 0 {
+            return Err("任务不存在".into());
         }
-        self.events.removed(id);
-        drop(tasks);
         Ok(())
     }
 
@@ -152,19 +292,35 @@ impl TaskState {
         ids: &[String],
         mut change: impl FnMut(&mut TaskRecord) -> bool,
     ) -> Result<Vec<TaskRecord>, String> {
-        let ids: std::collections::HashSet<_> = ids.iter().collect();
-        let mut tasks = self.tasks.lock().unwrap();
-        let old = tasks.clone();
+        let mut table = self.tasks.lock().unwrap();
+        let mut positions: Vec<_> = ids
+            .iter()
+            .filter_map(|id| table.by_id.get(id).copied())
+            .collect();
+        positions.sort_unstable();
+        positions.dedup();
+        let tasks = &mut table.rows;
+        let mut old = Vec::new();
         let mut changed = Vec::new();
-        for task in tasks.iter_mut().filter(|task| ids.contains(&task.id)) {
-            if change(task) {
+        for index in positions {
+            let task = &mut tasks[index];
+            let previous = task.clone();
+            if change(task) && task.id == previous.id {
+                old.push((index, previous));
                 changed.push(task.clone());
+            } else {
+                *task = previous;
             }
         }
         if !changed.is_empty() {
-            if let Err(error) = self.persist(&tasks) {
-                *tasks = old;
+            if let Err(error) = self.persist(tasks) {
+                for (index, task) in old {
+                    tasks[index] = task;
+                }
                 return Err(error);
+            }
+            for (index, task) in old {
+                table.refresh_path(index, &task);
             }
             for task in &changed {
                 self.events.updated(task.clone());
@@ -174,23 +330,52 @@ impl TaskState {
     }
 
     pub fn remove_many(&self, ids: &[String]) -> Result<usize, String> {
-        let ids: std::collections::HashSet<_> = ids.iter().collect();
-        let mut tasks = self.tasks.lock().unwrap();
-        let old = tasks.clone();
-        let removed: Vec<_> = tasks
+        let mut table = self.tasks.lock().unwrap();
+        let ids: HashSet<_> = ids
             .iter()
-            .filter(|task| ids.contains(&task.id))
-            .map(|task| task.id.clone())
+            .filter(|id| table.by_id.contains_key(*id))
             .collect();
-        if !removed.is_empty() {
-            tasks.retain(|task| !ids.contains(&task.id));
-            if let Err(error) = self.persist(&tasks) {
-                *tasks = old;
-                return Err(error);
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        // 移动记录，避免为删除几条任务深拷贝全部历史及音质快照。
+        let mut removed = Vec::with_capacity(ids.len());
+        let original = std::mem::take(&mut table.rows);
+        table.rows = Vec::with_capacity(original.len().saturating_sub(ids.len()));
+        for (index, row) in original.into_iter().enumerate() {
+            if ids.contains(&row.id) {
+                removed.push((index, row));
+            } else {
+                table.rows.push(row);
             }
-            for id in &removed {
-                self.events.removed(id);
+        }
+        if let Err(error) = self.persist(&table.rows) {
+            let kept = std::mem::take(&mut table.rows);
+            let mut kept = kept.into_iter();
+            let mut deleted = removed.into_iter().peekable();
+            let count = kept.len() + deleted.len();
+            for index in 0..count {
+                let row = if deleted.peek().is_some_and(|(i, _)| *i == index) {
+                    deleted.next().unwrap().1
+                } else {
+                    kept.next().unwrap()
+                };
+                table.rows.push(row);
             }
+            return Err(error);
+        }
+        for (_, task) in &removed {
+            table.release_path(task);
+            table.by_id.remove(&task.id);
+        }
+        let TaskTable { rows, by_id, .. } = &mut *table;
+        for (i, row) in rows.iter().enumerate().skip(removed[0].0) {
+            if let Some(position) = by_id.get_mut(&row.id) {
+                *position = i;
+            }
+        }
+        for (_, task) in &removed {
+            self.events.removed(&task.id);
         }
         Ok(removed.len())
     }
@@ -200,14 +385,16 @@ impl TaskState {
     }
 
     pub fn progress(&self, id: &str, downloaded: u64, total: u64, speed: u64) {
-        let mut tasks = self.tasks.lock().unwrap();
-        let Some(index) = tasks.iter().position(|task| task.id == id) else {
+        let mut table = self.tasks.lock().unwrap();
+        let Some(&index) = table.by_id.get(id) else {
             return;
         };
+        let tasks = &mut table.rows;
         // 迟到的进度事件不得改写已结束、等待恢复或正在处理元数据的任务。
         if matches!(
             tasks[index].status,
-            TaskStatus::Completed
+            TaskStatus::Paused
+                | TaskStatus::Completed
                 | TaskStatus::Error
                 | TaskStatus::Interrupted
                 | TaskStatus::Processing
@@ -218,7 +405,7 @@ impl TaskState {
         // 所以仅在首次进度触发 Waiting -> Downloading 时持久化；
         // 后续 downloaded/speed 更新内存和前端投影，不做每片段整表写盘。
         let needs_persist = tasks[index].status == TaskStatus::Waiting;
-        let previous = tasks[index].clone();
+        let previous = needs_persist.then(|| tasks[index].clone());
         {
             let task = &mut tasks[index];
             task.downloaded = downloaded;
@@ -229,8 +416,8 @@ impl TaskState {
             }
             task.error_msg = None;
         }
-        if needs_persist {
-            if let Err(e) = self.persist(&tasks) {
+        if let Some(previous) = previous {
+            if let Err(e) = self.persist(tasks) {
                 tasks[index] = previous;
                 log::warn!("更新下载进度失败 {id}: {e}");
                 return;
@@ -239,28 +426,35 @@ impl TaskState {
         self.events.updated(tasks[index].clone());
     }
 
-    pub fn file_complete(&self, id: &str) {
+    pub fn file_complete(
+        &self,
+        id: &str,
+        checkpoint: Option<&AudioCheckpoint>,
+    ) -> Result<(), String> {
         // 文件传输结束后还有元数据等收尾操作，不能提前标记为 Completed。
-        if let Err(e) = self.update(id, true, |task| {
+        self.update(id, true, |task| {
             task.status = TaskStatus::Processing;
+            task.audio_checkpoint = checkpoint.cloned();
+            if let Some(audio) = checkpoint {
+                task.file_size = audio.size;
+            }
             task.downloaded = task.file_size;
             task.speed = None;
-        }) {
-            log::warn!("更新任务处理状态失败 {id}: {e}");
-        }
+        })
+        .map(|_| ())
     }
 
-    pub fn completed(&self, id: &str, path: &str) {
+    pub fn completed(&self, id: &str, path: &str) -> Result<(), String> {
         // 只有收尾成功后才记录最终文件路径，供“打开文件位置”和删除文件使用。
-        if let Err(e) = self.update(id, true, |task| {
+        self.update(id, true, |task| {
             task.status = TaskStatus::Completed;
+            task.audio_checkpoint = None;
             task.file_path = Some(path.to_string());
             task.downloaded = task.file_size;
             task.speed = None;
             task.error_msg = None;
-        }) {
-            log::warn!("更新任务完成状态失败 {id}: {e}");
-        }
+        })
+        .map(|_| ())
     }
 
     pub fn failed(&self, id: &str, message: &str, offset: Option<u64>) {
@@ -273,7 +467,16 @@ impl TaskState {
                 task.downloaded = offset;
             }
         }) {
+            // 存储持续不可用时仍向当前会话报告失败，避免退出的 worker 一直显示为处理中。
             log::warn!("更新任务错误状态失败 {id}: {e}");
+            let _ = self.update(id, false, |task| {
+                task.status = TaskStatus::Error;
+                task.error_msg = Some(format!("{message}（任务记录未保存：{e}）"));
+                task.speed = None;
+                if let Some(offset) = offset {
+                    task.downloaded = offset;
+                }
+            });
         }
     }
 }
@@ -338,6 +541,46 @@ mod tests {
         .unwrap();
         task.status = status;
         task
+    }
+
+    #[test]
+    fn indexes_follow_path_changes_and_partial_removal_rollback() {
+        let repository = Arc::new(MemoryRepository::new(vec![]));
+        let state =
+            TaskState::load(repository.clone(), Arc::new(RecordedEvents::default())).unwrap();
+        let rows: Vec<_> = (0..6)
+            .map(|i| {
+                let mut row = task(TaskStatus::Waiting);
+                row.id = i.to_string();
+                row.save_path = Some(format!("{i}.mp3"));
+                row
+            })
+            .collect();
+        state.insert_many(&rows).unwrap();
+        let ids = ["1".to_string(), "4".to_string()];
+        repository.fail_save.store(true, Ordering::SeqCst);
+        assert!(state.remove_many(&ids).is_err());
+        assert!(state
+            .update("2", true, |t| t.save_path = Some("new.mp3".into()))
+            .is_err());
+        assert!(!state.path_reserved("new.mp3"));
+        for row in &rows {
+            assert_eq!(state.get(&row.id).unwrap().save_path, row.save_path);
+            assert!(state.path_reserved(row.save_path.as_deref().unwrap()));
+        }
+        repository.fail_save.store(false, Ordering::SeqCst);
+        assert_eq!(state.remove_many(&ids).unwrap(), 2);
+        assert!(!state.path_reserved("1.mp3"));
+        assert!(state.get("4").is_none());
+        state
+            .update("2", true, |t| t.save_path = Some("new.mp3".into()))
+            .unwrap();
+        assert!(!state.path_reserved("2.mp3"));
+        assert!(state.path_reserved("new.mp3"));
+        assert!(!state.path_reserved_except("new.mp3", "2"));
+        state.completed("2", "new.mp3").unwrap();
+        assert!(!state.path_reserved("new.mp3"));
+        assert_eq!(state.get("5").unwrap().id, "5");
     }
 
     #[test]
@@ -473,6 +716,32 @@ mod tests {
         assert!(state.insert(task(TaskStatus::Waiting)).is_err());
         assert!(state.list().is_empty());
         assert!(events.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn batch_insert_is_atomic_and_failed_completion_never_broadcasts_success() {
+        let repository = Arc::new(MemoryRepository::new(Vec::new()));
+        let events = Arc::new(RecordedEvents::default());
+        let state = TaskState::load(repository.clone(), events.clone()).unwrap();
+        let mut second = task(TaskStatus::Waiting);
+        second.id = "second".into();
+        let records = [task(TaskStatus::Processing), second];
+        repository.fail_save.store(true, Ordering::SeqCst);
+        assert!(state.insert_many(&records).is_err());
+        assert!(events.0.lock().unwrap().is_empty());
+        assert!(state.list().is_empty());
+        repository.fail_save.store(false, Ordering::SeqCst);
+        state.insert_many(&records).unwrap();
+        assert_eq!(repository.saves.load(Ordering::SeqCst), 1);
+        repository.fail_save.store(true, Ordering::SeqCst);
+        assert!(state.completed("task-1", "song.mp3").is_err());
+        assert_eq!(events.0.lock().unwrap().len(), 2);
+        state.failed("task-1", "无法记录完成状态", None);
+        assert_eq!(state.get("task-1").unwrap().status, TaskStatus::Error);
+        assert_eq!(
+            repository.rows.lock().unwrap()[0].status,
+            TaskStatus::Processing
+        );
     }
 
     #[test]

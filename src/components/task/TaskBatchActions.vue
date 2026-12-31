@@ -5,6 +5,15 @@
             个任务已选择
         </span>
         <div class="batch-btns">
+            <n-button
+                v-if="waitingCount"
+                size="small"
+                round
+                type="primary"
+                secondary
+                @click="emit('prioritize')"
+                >优先下载（{{ waitingCount }}）</n-button
+            >
             <n-button size="small" round @click="emit('pause')"
                 >暂停所选</n-button
             >
@@ -35,9 +44,11 @@ import { NButton, NPopconfirm, NCheckbox, NSpace } from 'naive-ui'
 
 defineProps<{
     selectedCount: number
+    waitingCount: number
 }>()
 
 const emit = defineEmits<{
+    (e: 'prioritize'): void
     (e: 'pause'): void
     (e: 'resume'): void
     (e: 'clear', deleteFile: boolean): void

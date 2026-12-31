@@ -28,20 +28,31 @@
         </div>
 
         <div v-if="songs.length > 0" class="song-items">
-            <SongItem
-                v-for="song in songs"
-                :key="song.mid"
-                :song="song"
-                :selected="selectedIdSet.has(song.mid)"
-                :selection-disabled="selectingAll"
-                @toggle-select="(val) => toggleSelect(song.mid, val)"
-                @download="(song) => $emit('download', song)"
-                @click-artist="
-                    (platform, artist) =>
-                        $emit('click-artist', platform, artist)
-                "
-                @click-album="(song) => $emit('click-album', song)"
-            />
+            <div
+                v-for="block in blocks"
+                :key="block.index"
+                v-song-block="block.index"
+                class="song-block"
+                :style="{ height: block.height }"
+                @focusin="focused = block.index"
+                @focusout="focused = undefined"
+            >
+                <SongItem
+                    v-for="song in block.songs"
+                    :key="song.mid"
+                    :song="song"
+                    :playback-queue="songs"
+                    :selected="selectedIdSet.has(song.mid)"
+                    :selection-disabled="selectingAll"
+                    @toggle-select="(val) => toggleSelect(song.mid, val)"
+                    @download="(song) => $emit('download', song)"
+                    @click-artist="
+                        (platform, artist) =>
+                            $emit('click-artist', platform, artist)
+                    "
+                    @click-album="(song) => $emit('click-album', song)"
+                />
+            </div>
         </div>
 
         <slot v-else-if="!hasMore" name="empty">
@@ -76,6 +87,7 @@
 import { computed, ref } from 'vue'
 import { NAlert, NCheckbox, NEmpty, NButton } from 'naive-ui'
 import type { ArtistReference, SongInfo } from '../../types'
+import { useSongWindow } from '../../composables/useSongWindow'
 import SongItem from './SongItem.vue'
 import LoadMoreButton from './LoadMoreButton.vue'
 
@@ -105,6 +117,7 @@ const emit = defineEmits<{
     (e: 'load-more'): void // 新增分页加载更多事件
 }>()
 
+const { blocks, focused, vSongBlock } = useSongWindow(() => props.songs)
 const selectedIdSet = computed(() => new Set(props.selectedIds))
 const loadedSelectionRequested = ref(false)
 const showLoadAll = computed(
@@ -171,7 +184,8 @@ function toggleSelect(songMid: string, selected: boolean) {
     background: var(--bg-surface-subtle);
 }
 
-.song-items {
+.song-items,
+.song-block {
     display: flex;
     flex-direction: column;
     gap: 10px;

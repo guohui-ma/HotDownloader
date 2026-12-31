@@ -3,7 +3,13 @@ import { NButton, NPopconfirm, NCheckbox, NSpace } from 'naive-ui'
 import type { TaskRecord } from '../../types'
 
 export type TaskAction =
-    'cancel' | 'pause' | 'resume' | 'retry' | 'remove' | 'open-location'
+    | 'cancel'
+    | 'pause'
+    | 'resume'
+    | 'retry'
+    | 'remove'
+    | 'open-location'
+    | 'prioritize'
 
 export interface TaskActionExtra {
     deleteFile?: boolean
@@ -20,6 +26,27 @@ export interface TaskActionContext {
     isAndroid?: boolean
 }
 
+export const errorLabels: Record<
+    NonNullable<TaskRecord['errorKind']>,
+    string
+> = {
+    credentials: '登录状态异常',
+    linkExpired: '下载链接过期',
+    network: '网络异常',
+    rateLimited: '请求受限',
+    quality: '音质不可用',
+    storage: '存储异常',
+    postprocess: '下载收尾失败',
+    audioChanged: '无法复用音频',
+    other: '',
+}
+
+export function taskErrorText(task: TaskRecord) {
+    const label = task.errorKind && errorLabels[task.errorKind]
+    const reason = task.errorMsg || '下载失败'
+    return label && !reason.startsWith(label) ? `${label} · ${reason}` : reason
+}
+
 export function renderActions(
     task: TaskRecord,
     context: TaskActionContext,
@@ -33,8 +60,20 @@ export function renderActions(
         return nodes
     }
 
-    // 等待中：取消（可能文件尚未创建，但用户可选择同时删除潜在的空文件）
+    // 优先下载只影响仍在就绪队列中的任务，已启动的任务由后端返回提示。
     if (task.status === 'waiting') {
+        nodes.push(
+            h(
+                NButton,
+                {
+                    size: 'small',
+                    type: 'primary',
+                    secondary: true,
+                    onClick: () => emit('prioritize', taskId),
+                },
+                () => '优先下载',
+            ),
+        )
         nodes.push(createCancelWithDeletePopconfirm(emit, taskId))
     }
 
@@ -84,7 +123,12 @@ export function renderActions(
                             taskId,
                         ),
                 },
-                () => (task.status === 'interrupted' ? '恢复' : '重试'),
+                () =>
+                    task.audioCheckpoint
+                        ? '重试收尾'
+                        : task.status === 'interrupted'
+                          ? '恢复'
+                          : '重试',
             ),
         )
         nodes.push(
@@ -92,8 +136,10 @@ export function renderActions(
                 emit,
                 taskId,
                 '确定删除该任务记录吗？',
-                '同时删除未下载完成的文件',
-                task.status === 'error', // 中断任务的未完成文件通常用于续传
+                task.audioCheckpoint
+                    ? '同时删除已保存的音频文件'
+                    : '同时删除未下载完成的文件',
+                task.status === 'error' && !task.audioCheckpoint,
             ),
         )
     }

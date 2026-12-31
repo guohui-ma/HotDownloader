@@ -90,6 +90,7 @@ export interface Settings {
     /** 用户定义的降级尝试顺序；排在目标音质之后的项目才会被依次尝试。 */
     qualityDowngradeOrder: Quality[]
     downloadDir: string
+    directoryTemplate: string
     namingTemplate: string
     maxConcurrent: number
     jumpToTask: boolean
@@ -252,6 +253,22 @@ export interface TaskRecord {
     quality: Quality // 实际选择的品质标签
     status: TaskStatus
     errorMsg?: string
+    errorKind?:
+        | 'credentials'
+        | 'linkExpired'
+        | 'network'
+        | 'rateLimited'
+        | 'quality'
+        | 'storage'
+        | 'postprocess'
+        | 'audioChanged'
+        | 'other'
+    /** 由 Rust 保存并核对，前端仅据其存在决定是否显示收尾重试。 */
+    audioCheckpoint?: {
+        size: number
+        modified: { secs_since_epoch: number; nanos_since_epoch: number }
+        safUri?: string
+    }
     filePath?: string
     fileSize: number
     downloaded: number
@@ -317,6 +334,7 @@ export const DEFAULT_SETTINGS: Settings = {
     // 必须克隆默认数组，避免设置页排序时意外修改全局常量。
     qualityDowngradeOrder: [...QUALITY_DOWNGRADE_ORDER],
     downloadDir: '',
+    directoryTemplate: '',
     namingTemplate: '{song} - {artist}',
     maxConcurrent: 3,
     jumpToTask: true,

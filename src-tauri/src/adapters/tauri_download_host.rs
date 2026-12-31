@@ -127,12 +127,21 @@ impl DownloadProgressSink for TauriDownloadProgressSink {
         progress::emit_progress(&self.app, task_id, downloaded, total, speed);
     }
 
-    fn file_complete(&self, task_id: &str) {
-        progress::emit_file_complete(&self.app, task_id);
+    fn file_complete(
+        &self,
+        task_id: &str,
+        checkpoint: Option<&hotdownloader_core::task::contract::AudioCheckpoint>,
+    ) -> Result<(), String> {
+        progress::emit_file_complete(&self.app, task_id, checkpoint)
     }
 
-    fn completed(&self, task_id: &str, final_path: &str, saf_folder_uri: Option<String>) {
-        progress::emit_completed(&self.app, task_id, final_path, saf_folder_uri);
+    fn completed(
+        &self,
+        task_id: &str,
+        final_path: &str,
+        saf_folder_uri: Option<String>,
+    ) -> Result<(), String> {
+        progress::emit_completed(&self.app, task_id, final_path, saf_folder_uri)
     }
 
     fn error(&self, task_id: &str, message: &str) {
@@ -234,7 +243,7 @@ impl DownloadLinkProvider for TauriDownloadLinkProvider {
                 let store = crate::commands::api::login::kugou_store(&self.app)?;
                 let params = store.request_params()?;
                 hotdownloader_core::platforms::kugou::link::get_download_link_with_credentials(
-                    &reqwest::Client::builder()
+                    &hotdownloader_core::http::client_builder()
                         .timeout(std::time::Duration::from_secs(30))
                         .build()
                         .map_err(|e| e.to_string())?,

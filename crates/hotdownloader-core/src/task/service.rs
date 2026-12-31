@@ -67,7 +67,11 @@ impl<'a> TaskService<'a> {
     async fn register_engine_task(&self, task: &TaskRecord) -> Result<(), String> {
         let mut task = task.clone();
         // 旧版失败任务可能已保存超长目标；仅修复尚未创建的文件，不移动已有片段。
-        if let Some(saved) = task.save_path.as_deref() {
+        if let Some(saved) = task
+            .save_path
+            .as_deref()
+            .filter(|_| task.audio_checkpoint.is_none())
+        {
             let config = self.environment.download_config();
             let is_saf = config.download_dir == "saf://" && cfg!(target_os = "android");
             if !self
@@ -109,6 +113,7 @@ impl<'a> TaskService<'a> {
             url: String::new(),
             save_path: task.save_path.clone().unwrap_or_default(),
             quality: task.quality.clone(),
+            audio_checkpoint: task.audio_checkpoint.clone(),
             quality_filename: task.filename.clone(),
             key: String::new(),
             file_size: task.file_size,
@@ -128,6 +133,9 @@ impl<'a> TaskService<'a> {
     }
 
     async fn resume_offset(&self, task: &TaskRecord) -> u64 {
+        if let Some(audio) = &task.audio_checkpoint {
+            return audio.size;
+        }
         // 内存中的 downloaded 可能来自上次进度事件，断点续传必须以实际文件长度为准。
         // SAF 路径不能直接用 std::fs 读取；此处回退到 0，让下载器从头处理。
         let path = match task.save_path.as_deref() {
@@ -152,8 +160,19 @@ impl<'a> TaskService<'a> {
         is_saf: bool,
         saf_folder_uri: Option<&str>,
     ) -> Result<String, String> {
-        // 同时检查磁盘与尚未创建文件的排队任务，避免两个任务取得同一目标。
-        if !self.state.path_reserved(suggested)
+        self.unique_path_in_batch(original, suggested, is_saf, saf_folder_uri, &[])
+    }
+
+    fn unique_path_in_batch(
+        &self,
+        original: &str,
+        suggested: &str,
+        is_saf: bool,
+        saf_folder_uri: Option<&str>,
+        pending: &[TaskRecord],
+    ) -> Result<String, String> {
+        let reserved = |path: &str| self.state.path_reserved_in_batch(path, pending);
+        if !reserved(suggested)
             && !self
                 .environment
                 .file_exists(suggested, is_saf, saf_folder_uri)
@@ -162,7 +181,7 @@ impl<'a> TaskService<'a> {
         }
         for n in 1..10_000 {
             let candidate = crate::download::path::numbered_path(original, n, is_saf)?;
-            if !self.state.path_reserved(&candidate)
+            if !reserved(&candidate)
                 && !self
                     .environment
                     .file_exists(&candidate, is_saf, saf_folder_uri)
@@ -194,19 +213,68 @@ impl<'a> TaskService<'a> {
         request: CreateTaskRequest,
         reuse_history: bool,
     ) -> Result<CreateTaskResult, String> {
+        self.create_batch(vec![request], reuse_history)
+            .await?
+            .pop()
+            .unwrap()
+    }
+
+    pub async fn create_download_tasks(
+        &self,
+        requests: Vec<CreateTaskRequest>,
+    ) -> Result<Vec<Result<CreateTaskResult, String>>, String> {
+        if requests.is_empty() || requests.len() > 50 {
+            return Err("每批应包含 1 至 50 首歌曲".into());
+        }
+        self.create_batch(requests, false).await
+    }
+
+    async fn create_batch(
+        &self,
+        requests: Vec<CreateTaskRequest>,
+        reuse_history: bool,
+    ) -> Result<Vec<Result<CreateTaskResult, String>>, String> {
+        let _guard = self.state.creation_lock.lock().await;
+        let mut pending = Vec::new();
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            let result = self.prepare_task(request, reuse_history, &pending).await;
+            if let Ok(CreateTaskResult::Created { task }) = &result {
+                pending.push((**task).clone());
+            }
+            results.push(result);
+        }
+        // 整批只提交一次，失败时既不广播也不注册下载器。
+        self.state.insert_many(&pending)?;
+        for result in &mut results {
+            if let Ok(CreateTaskResult::Created { task }) = result {
+                if task.status == TaskStatus::Waiting {
+                    if let Err(e) = self.register_engine_task(task).await {
+                        self.state.failed(&task.id, &e, None);
+                        *result = Err(e);
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    async fn prepare_task(
+        &self,
+        request: CreateTaskRequest,
+        reuse_history: bool,
+        pending: &[TaskRecord],
+    ) -> Result<CreateTaskResult, String> {
         request.song.platform.parse::<Platform>()?;
         let state = self.state;
-        // 锁覆盖路径检查、占用和入队，防止并发创建时绕过重名判断。
-        let _creation_guard = state.creation_lock.lock().await;
-        // MID 检查与持久化、引擎注册共用同一临界区，所有入口都无法并发创建副本。
-        // 空 MID 的平台歌曲回退到歌曲 ID，避免把不同歌曲当成同一首。
-        if let Some(task) = state
-            .list()
-            .into_iter()
+        let matches = state.matching(&request.song);
+        if let Some(task) = matches
+            .iter()
+            .chain(pending.iter().filter(|task| {
+                RecordingIdentity::from(*task).matches(RecordingIdentity::from(&request.song))
+            }))
             .filter(|task| {
-                RecordingIdentity::from(task).matches(RecordingIdentity::from(&request.song))
-                    && (reuse_history
-                        || !matches!(task.status, TaskStatus::Completed | TaskStatus::Error))
+                reuse_history || !matches!(task.status, TaskStatus::Completed | TaskStatus::Error)
             })
             .max_by_key(|task| {
                 (
@@ -217,7 +285,7 @@ impl<'a> TaskService<'a> {
             })
         {
             return Ok(CreateTaskResult::Existing {
-                task: Box::new(task),
+                task: Box::new(task.clone()),
             });
         }
         let rules = self.environment.task_rules();
@@ -230,9 +298,8 @@ impl<'a> TaskService<'a> {
                 "cancel" => Some(DuplicateAction::Cancel),
                 _ => None,
             });
-        let completed = state.list().into_iter().any(|task| {
+        let completed = matches.iter().any(|task| {
             task.status == TaskStatus::Completed
-                && RecordingIdentity::from(&task).matches(RecordingIdentity::from(&request.song))
                 && task
                     .file_path
                     .as_deref()
@@ -286,6 +353,10 @@ impl<'a> TaskService<'a> {
             } else {
                 TaskStatus::Error
             },
+            error_kind: selected
+                .is_none()
+                .then_some(super::contract::TaskErrorKind::Quality),
+            audio_checkpoint: None,
             error_msg: if selected.is_some() {
                 None
             } else {
@@ -304,18 +375,10 @@ impl<'a> TaskService<'a> {
 
         if selected.is_some() {
             let path = self.task_path_check(&task).await?;
-            let reserved = state.path_reserved(&path.original_path);
+            let reserved = state.path_reserved_in_batch(&path.original_path, pending);
             if path.exists || reserved {
                 // 请求中的显式选择优先于默认策略；ask 返回结果让 UI 弹窗，
                 // 用户决定后再调用同一个命令，不能由 UI 自己计算重命名路径。
-                let action = request
-                    .duplicate_action
-                    .or(match rules.duplicate_strategy.as_str() {
-                        "overwrite" => Some(DuplicateAction::Overwrite),
-                        "rename" => Some(DuplicateAction::Rename),
-                        "cancel" => Some(DuplicateAction::Cancel),
-                        _ => None,
-                    });
                 match action {
                     None => {
                         return Ok(CreateTaskResult::NeedsConfirmation {
@@ -324,11 +387,12 @@ impl<'a> TaskService<'a> {
                     }
                     Some(DuplicateAction::Cancel) => return Ok(CreateTaskResult::Cancelled),
                     Some(DuplicateAction::Rename) => {
-                        task.save_path = Some(self.unique_path(
+                        task.save_path = Some(self.unique_path_in_batch(
                             &path.original_path,
                             &path.suggested_path,
                             path.is_saf,
                             path.saf_folder_uri.as_deref(),
+                            pending,
                         )?)
                     }
                     Some(DuplicateAction::Overwrite) if reserved => {
@@ -346,14 +410,6 @@ impl<'a> TaskService<'a> {
             .save_path
             .as_deref()
             .and_then(crate::download::path::truncation_warning);
-        // 先持久化，再交给下载器；窗口关闭或注册失败时仍能看到任务及错误。
-        state.insert(task.clone())?;
-        if task.status == TaskStatus::Waiting {
-            if let Err(e) = self.register_engine_task(&task).await {
-                state.failed(&task.id, &e, None);
-                return Err(e);
-            }
-        }
         Ok(CreateTaskResult::Created {
             task: Box::new(task),
         })
@@ -365,18 +421,27 @@ impl<'a> TaskService<'a> {
         self.pause_task_locked(task_id).await
     }
 
+    fn mark_paused(task: &mut TaskRecord) -> bool {
+        if !matches!(task.status, TaskStatus::Waiting | TaskStatus::Downloading) {
+            return false;
+        }
+        task.status = TaskStatus::Paused;
+        task.speed = None;
+        true
+    }
+
     async fn pause_task_locked(&self, task_id: String) -> Result<(), String> {
         let state = self.state;
         let task = state.get(&task_id).ok_or("任务不存在")?;
         if task.status != TaskStatus::Downloading && task.status != TaskStatus::Waiting {
             return Err("只有等待或下载中的任务可以暂停".into());
         }
-        // 先让下载器停止工作，再更新权威状态，避免 UI 先显示暂停但仍在写文件。
+        // 持久化通过后才改变控制器，写盘失败时 worker 继续原来的工作。
+        let changed = state.update_many(std::slice::from_ref(&task_id), Self::mark_paused)?;
+        if changed.is_empty() {
+            return Err("任务已结束或进入收尾阶段".into());
+        }
         self.engine.pause(&task_id).await;
-        state.update(&task_id, true, |task| {
-            task.status = TaskStatus::Paused;
-            task.speed = None;
-        })?;
         if self.engine.queue.status().paused {
             self.engine.queue.remember_paused(&task_id);
         }
@@ -386,59 +451,78 @@ impl<'a> TaskService<'a> {
     pub async fn resume_task(&self, task_id: String) -> Result<(), String> {
         let state = self.state;
         let _creation_guard = state.creation_lock.lock().await;
-        self.resume_task_locked(task_id).await
+        let result = self.resume_many_locked(&[task_id]).await?;
+        match result.errors.into_iter().next() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
-    async fn resume_task_locked(&self, task_id: String) -> Result<(), String> {
-        let state = self.state;
-        if self.engine.queue.status().paused {
-            self.engine.queue.remember_paused(&task_id);
-            return Err("下载队列已暂停，请先恢复队列".into());
-        }
-        let task = state.get(&task_id).ok_or("任务不存在")?;
-        match task.status {
-            TaskStatus::Paused
-                if !task.error_msg.as_deref().is_some_and(|error| {
-                    error.starts_with(crate::download::queue::QUEUE_PAUSED)
-                }) =>
+    /// 一次提交所有可恢复任务的等待状态，保存失败时不唤醒任何控制器。
+    async fn resume_many_locked(&self, ids: &[String]) -> Result<BatchResult, String> {
+        let mut offsets = std::collections::HashMap::new();
+        let mut eligible = Vec::new();
+        let mut errors = Vec::new();
+        for id in ids {
+            if self.engine.queue.status().paused {
+                // 被拒绝的恢复操作不能把用户主动暂停的任务加入队列恢复名单。
+                errors.push("下载队列已暂停，请先恢复队列".to_string());
+                continue;
+            }
+            let Some(task) = self.state.get(id) else {
+                errors.push(format!("任务不存在：{id}"));
+                continue;
+            };
+            if !matches!(task.status, TaskStatus::Paused | TaskStatus::Interrupted) {
+                errors.push(format!("只有暂停或中断的任务可以恢复：{id}"));
+                continue;
+            }
+            if task.status == TaskStatus::Interrupted
+                || task
+                    .error_msg
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with(crate::download::queue::QUEUE_PAUSED))
             {
-                // 同一进程中的暂停保留了下载器上下文，直接恢复运行即可。
-                if let Some(started) = self.engine.resume(&task_id).await {
-                    state.update(&task_id, true, |task| {
-                        task.status = if started {
-                            TaskStatus::Downloading
-                        } else {
-                            TaskStatus::Waiting
-                        };
-                        task.error_msg = None;
-                    })?;
-                } else {
-                    let resumed = state.update(&task_id, true, |task| {
-                        task.status = TaskStatus::Waiting;
-                        task.error_msg = None;
-                    })?;
-                    self.register_engine_task(&resumed).await?;
-                }
+                self.engine.wait_for_task_exit(id).await;
+                offsets.insert(id.clone(), self.resume_offset(&task).await);
             }
-            TaskStatus::Interrupted | TaskStatus::Paused => {
-                // 进程重启后的下载器上下文已经消失；按磁盘文件长度恢复原品质任务。
-                // 此操作保留 retry_count，下载错误的重试与降级仍由 retry_task 处理。
-                self.engine.wait_for_task_exit(&task_id).await;
-                let offset = self.resume_offset(&task).await;
-                let resumed = state.update(&task_id, true, |record| {
-                    record.status = TaskStatus::Waiting;
-                    record.downloaded = offset;
-                    record.speed = None;
-                    record.error_msg = None;
-                })?;
-                if let Err(error) = self.register_engine_task(&resumed).await {
-                    state.failed(&task_id, &format!("启动下载失败: {error}"), None);
-                    return Err(error);
-                }
-            }
-            _ => return Err("只有暂停或中断的任务可以恢复".into()),
+            eligible.push(id.clone());
         }
-        Ok(())
+        let resumed = self.state.update_many(&eligible, |task| {
+            if !matches!(task.status, TaskStatus::Paused | TaskStatus::Interrupted) {
+                return false;
+            }
+            if let Some(offset) = offsets.get(&task.id) {
+                task.downloaded = *offset;
+            }
+            task.status = TaskStatus::Waiting;
+            task.speed = None;
+            task.error_msg = None;
+            true
+        })?;
+        if resumed.len() != eligible.len() {
+            errors.push(format!(
+                "{} 个任务状态已变化",
+                eligible.len() - resumed.len()
+            ));
+        }
+        let mut succeeded = 0;
+        for task in resumed {
+            if offsets.contains_key(&task.id) || self.engine.resume(&task.id).await.is_none() {
+                if let Err(error) = self.register_engine_task(&task).await {
+                    self.state
+                        .failed(&task.id, &format!("启动下载失败: {error}"), None);
+                    errors.push(format!("{}: {error}", task.id));
+                    continue;
+                }
+            }
+            succeeded += 1;
+        }
+        Ok(BatchResult {
+            succeeded,
+            failed: ids.len() - succeeded,
+            errors,
+        })
     }
 
     pub async fn cancel_task(&self, task_id: String, delete_file: bool) -> Result<(), String> {
@@ -535,21 +619,32 @@ impl<'a> TaskService<'a> {
         if task.status != TaskStatus::Error {
             return Ok(false);
         }
-        if state.list().iter().any(|other| {
-            other.id != task.id
-                && RecordingIdentity::from(other).matches(RecordingIdentity::from(&task))
-                && !matches!(other.status, TaskStatus::Completed | TaskStatus::Error)
-        }) {
+        if state.has_active_duplicate(&task) {
             return Err("此歌曲已有未结束的下载任务".into());
         }
         let engine = self.engine;
         // 上一轮 worker 可能刚发出失败事件但尚未退出；先等待，避免新旧 worker 并发写入。
         engine.wait_for_task_exit(&task_id).await;
         let rules = self.environment.task_rules();
-        let next_count = task.retry_count + 1;
-        let postprocess_failed = task.error_msg.as_deref().is_some_and(|error| {
-            error.starts_with(crate::download::postprocess::POSTPROCESS_FAILED)
-        });
+        // 已确认完整的音频仅重新排队收尾，不消耗下载重试次数，也不触发音质降级。
+        if task.audio_checkpoint.is_some()
+            && desired_quality
+                .as_ref()
+                .map_or(true, |quality| quality == &task.quality)
+        {
+            let queued = state.update(&task_id, true, |task| {
+                task.error_msg = None;
+                task.status = TaskStatus::Waiting;
+            })?;
+            if let Err(error) = self.register_engine_task(&queued).await {
+                state.failed(&task_id, &error, None);
+                return Err(error);
+            }
+            return Ok(true);
+        }
+        let next_count = task.retry_count.saturating_add(1);
+        let postprocess_failed =
+            task.error_kind == Some(super::contract::TaskErrorKind::Postprocess);
         if let Some(desired) = desired_quality {
             let available = task
                 .available_qualities
@@ -560,6 +655,7 @@ impl<'a> TaskService<'a> {
                 .ok_or("所选音质及允许的降级音质不可用")?
                 .clone();
             if selected.quality != task.quality {
+                task.audio_checkpoint = None;
                 task.quality = selected.quality;
                 task.filename = selected.filename;
                 task.file_size = selected.size;
@@ -652,6 +748,7 @@ impl<'a> TaskService<'a> {
             .and_then(crate::download::path::truncation_warning);
         // 先提交等待状态及本次重试参数，前端随后只接收状态快照。
         state.update(&task_id, true, |record| {
+            record.audio_checkpoint = task.audio_checkpoint.clone();
             record.quality = task.quality.clone();
             record.filename = task.filename.clone();
             record.file_size = task.file_size;
@@ -714,11 +811,17 @@ impl<'a> TaskService<'a> {
         &self,
         request: crate::task::contract::BatchControlRequest,
     ) -> Result<BatchResult, String> {
-        if !matches!(request.action.as_str(), "pause" | "resume" | "remove") {
+        if !matches!(
+            request.action.as_str(),
+            "pause" | "resume" | "remove" | "prioritize"
+        ) {
             return Err("未知批量任务操作".into());
         }
         if request.task_ids.is_some() == request.statuses.is_some() {
             return Err("请指定任务 ID 或任务状态其中一种选择范围".into());
+        }
+        if request.action == "prioritize" && (request.task_ids.is_none() || request.delete_file) {
+            return Err("优先下载仅接受等待任务 ID".into());
         }
         let _guard = self.state.creation_lock.lock().await;
         if request.action == "remove"
@@ -737,72 +840,55 @@ impl<'a> TaskService<'a> {
                 .into_iter()
                 .collect()
         } else {
-            self.state
-                .list()
-                .into_iter()
-                .filter(|task| request.statuses.as_ref().unwrap().contains(&task.status))
-                .map(|task| task.id)
-                .collect()
+            self.state.ids_in(request.statuses.as_deref().unwrap())
         };
         let mut result = BatchResult {
             succeeded: 0,
             failed: 0,
             errors: vec![],
         };
+        if request.action == "prioritize" {
+            let waiting = ids
+                .iter()
+                .filter(|id| {
+                    self.state
+                        .get(id)
+                        .is_some_and(|task| task.status == TaskStatus::Waiting)
+                })
+                .map(String::as_str)
+                .collect();
+            result.succeeded = self.engine.prioritize(&waiting).await;
+            result.failed = ids.len() - result.succeeded;
+            if result.failed > 0 {
+                result
+                    .errors
+                    .push(format!("{} 个任务已启动或不在等待队列中", result.failed));
+            }
+            return Ok(result);
+        }
         if request.action == "remove" {
             return self.remove_tasks_locked(ids, request.delete_file).await;
         }
         if request.action == "pause" {
-            let previous: Vec<_> = ids
-                .iter()
-                .filter_map(|id| self.state.get(id))
-                .filter(|task| matches!(task.status, TaskStatus::Waiting | TaskStatus::Downloading))
-                .collect();
-            for task in &previous {
+            let paused = self.state.update_many(&ids, Self::mark_paused)?;
+            for task in &paused {
                 self.engine.pause(&task.id).await;
             }
-            let paused = match self.state.update_many(&ids, |task| {
-                if !matches!(task.status, TaskStatus::Waiting | TaskStatus::Downloading) {
-                    return false;
-                }
-                task.status = TaskStatus::Paused;
-                task.speed = None;
-                true
-            }) {
-                Ok(paused) => paused,
-                Err(error) => {
-                    for task in previous {
-                        self.engine.resume(&task.id).await;
-                    }
-                    return Err(error);
-                }
-            };
             if self.engine.queue.status().paused {
                 for task in &paused {
                     self.engine.queue.remember_paused(&task.id);
                 }
             }
             result.succeeded = paused.len();
+            result.failed = ids.len() - paused.len();
+            if result.failed > 0 {
+                result
+                    .errors
+                    .push(format!("{} 个任务不存在或已无法暂停", result.failed));
+            }
             return Ok(result);
         }
-        for id in ids {
-            let outcome = match request.action.as_str() {
-                "pause" => self.pause_task_locked(id.clone()).await,
-                "resume" => self.resume_task_locked(id.clone()).await,
-                _ => {
-                    self.cancel_task_locked(id.clone(), request.delete_file)
-                        .await
-                }
-            };
-            match outcome {
-                Ok(()) => result.succeeded += 1,
-                Err(error) => {
-                    result.failed += 1;
-                    result.errors.push(format!("{id}: {error}"));
-                }
-            }
-        }
-        Ok(result)
+        self.resume_many_locked(&ids).await
     }
 
     pub fn set_max_concurrent(&self, max: u32) -> Result<(), String> {
@@ -821,13 +907,8 @@ impl<'a> TaskService<'a> {
         };
         // 路径检查与 worker 使用同一套核心配置规则，避免创建和实际下载选择不同的目录。
         let config = self.environment.download_config();
-        let (is_saf, download_dir, saf_folder_uri) = crate::download::path::resolve_download_path(
-            &config.download_dir,
-            &config.naming_template,
-            config.saf_folder_uri.as_deref(),
-            &song_info,
-            &task.filename,
-        )?;
+        let (is_saf, download_dir, saf_folder_uri) =
+            crate::download::path::resolve_task_path(&config, &song_info, &task.filename)?;
 
         // 路径解析交给运行时。Android 传入相对文件名，普通文件系统传入完整路径。
         let exists = self
@@ -966,6 +1047,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_reserves_paths_and_reuses_matching_songs_before_persisting() {
+        let state = TaskState::load(
+            Arc::new(MemoryRepository(Mutex::new(vec![]))),
+            Arc::new(QuietEvents),
+        )
+        .unwrap();
+        let engine = DownloadEngine::new(
+            Arc::new(QuietRunner),
+            Arc::new(LocalFileDeleter),
+            Arc::new(NoopCompletionNotifier),
+        );
+        let environment = ExistingOriginalPath {
+            download_dir: std::env::temp_dir().to_string_lossy().into(),
+            file_length: None,
+        };
+        let service = TaskService::new(&state, &engine, &environment);
+        let mut other = request(Some(DuplicateAction::Rename));
+        other.song.mid = "other".into();
+        let mut conflict = request(None);
+        conflict.song.mid = "conflict".into();
+        let results = service
+            .create_download_tasks(vec![
+                request(Some(DuplicateAction::Rename)),
+                request(None),
+                other,
+                conflict,
+            ])
+            .await
+            .unwrap();
+        assert!(matches!(results[0], Ok(CreateTaskResult::Created { .. })));
+        assert!(matches!(results[1], Ok(CreateTaskResult::Existing { .. })));
+        assert!(matches!(results[2], Ok(CreateTaskResult::Created { .. })));
+        assert!(matches!(
+            results[3],
+            Ok(CreateTaskResult::NeedsConfirmation { .. })
+        ));
+        let tasks = state.list();
+        assert_eq!(tasks.len(), 2);
+        assert_ne!(tasks[0].save_path, tasks[1].save_path);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_reservations_cover_case_variants_within_and_across_batches() {
+        let state = TaskState::load(
+            Arc::new(MemoryRepository(Mutex::new(vec![]))),
+            Arc::new(QuietEvents),
+        )
+        .unwrap();
+        let engine = DownloadEngine::new(
+            Arc::new(QuietRunner),
+            Arc::new(LocalFileDeleter),
+            Arc::new(NoopCompletionNotifier),
+        );
+        let environment = ExistingOriginalPath {
+            download_dir: std::env::temp_dir().to_string_lossy().into(),
+            file_length: None,
+        };
+        let service = TaskService::new(&state, &engine, &environment);
+        let input = |title: &str| {
+            let mut req = request(Some(DuplicateAction::Rename));
+            req.song.mid = title.into();
+            req.song.title = title.into();
+            req
+        };
+        let results = service
+            .create_download_tasks(vec![input("Mix"), input("mix")])
+            .await
+            .unwrap();
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, Ok(CreateTaskResult::Created { .. }))));
+        service.create_download_task(input("MIX")).await.unwrap();
+        let rows = state.list();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1]
+            .save_path
+            .as_ref()
+            .unwrap()
+            .ends_with("mix - 歌手 (1).mp3"));
+        assert!(rows[2]
+            .save_path
+            .as_ref()
+            .unwrap()
+            .ends_with("MIX - 歌手 (2).mp3"));
+        let alias = rows[0]
+            .save_path
+            .as_ref()
+            .unwrap()
+            .to_uppercase()
+            .replace('\\', "/");
+        assert!(state.path_reserved(&alias));
+        state.remove(&rows[0].id).unwrap();
+        assert!(!state.path_reserved(&alias));
+    }
+
+    #[tokio::test]
     async fn long_name_conflicts_and_legacy_retry_share_the_bounded_path() {
         let state = TaskState::load(
             Arc::new(MemoryRepository(Mutex::new(vec![]))),
@@ -1065,11 +1243,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.succeeded, 125);
+        assert_eq!(result.failed, 0);
+        let paused_id = state.list()[0].id.clone();
+        let repeated = service
+            .control_tasks(BatchControlRequest {
+                action: "pause".into(),
+                task_ids: Some(vec![paused_id.clone(), paused_id, "missing".into()]),
+                statuses: None,
+                delete_file: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!((repeated.succeeded, repeated.failed), (0, 2));
+        assert!(!repeated.errors.is_empty());
         assert!(state
             .list()
             .iter()
             .all(|task| task.status == TaskStatus::Paused));
         service.control_queue("pause").await.unwrap();
+        assert!(service
+            .resume_task(state.list()[0].id.clone())
+            .await
+            .is_err());
         assert_eq!(
             service.control_queue("resume").await.unwrap().succeeded,
             0,
@@ -1095,6 +1290,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.succeeded, 125);
+        assert_eq!(result.failed, 0);
         assert!(state.list().is_empty());
         assert!(engine.queue.status().paused);
     }

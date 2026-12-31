@@ -229,6 +229,26 @@
                     <!-- 播放控制区 -->
                     <div class="transport-controls">
                         <button
+                            v-if="player.queue.length > 1"
+                            type="button"
+                            class="transport-btn"
+                            :disabled="player.queueIndex <= 0"
+                            aria-label="上一首"
+                            title="上一首"
+                            @click="player.changeTrack(-1)"
+                        >
+                            <svg
+                                width="22"
+                                height="22"
+                                viewBox="0 0 24 24"
+                                fill="currentColor"
+                                aria-hidden="true"
+                            >
+                                <path d="M5 5h2v14H5zm14 0L8 12l11 7z" />
+                            </svg>
+                        </button>
+
+                        <button
                             type="button"
                             class="transport-btn"
                             :disabled="player.duration <= 0"
@@ -236,7 +256,7 @@
                             title="后退 10 秒"
                             @click="seekBy(-10)"
                         >
-                            <AppIcon name="seek-back" :size="22" />
+                            <AppIcon name="seek-back" :size="20" />
                             <span class="seek-step">10s</span>
                         </button>
 
@@ -271,8 +291,30 @@
                             title="前进 10 秒"
                             @click="seekBy(10)"
                         >
-                            <AppIcon name="seek-forward" :size="22" />
+                            <AppIcon name="seek-forward" :size="20" />
                             <span class="seek-step">10s</span>
+                        </button>
+
+                        <button
+                            v-if="player.queue.length > 1"
+                            type="button"
+                            class="transport-btn"
+                            :disabled="
+                                player.queueIndex >= player.queue.length - 1
+                            "
+                            aria-label="下一首"
+                            title="下一首"
+                            @click="player.changeTrack(1)"
+                        >
+                            <svg
+                                width="22"
+                                height="22"
+                                viewBox="0 0 24 24"
+                                fill="currentColor"
+                                aria-hidden="true"
+                            >
+                                <path d="M17 5h2v14h-2zM5 5l11 7-11 7z" />
+                            </svg>
                         </button>
                     </div>
 

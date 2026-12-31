@@ -252,8 +252,102 @@ try {
     }
     assert.equal((await fetch(base + '/api/library')).status, 401)
     assert.equal((await fetch(base + '/api/queue')).status, 401)
-    assert.equal((await request('/api/queue/pause', 'POST')).status, 200)
+    const stream = await fetch(base + '/api/events', {
+        headers: { Authorization: 'Bearer fixture-monitor-access' },
+        signal: AbortSignal.timeout(5000),
+    })
+    const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader()
+    let frames = ''
+    async function nextQueueStatus() {
+        while (true) {
+            const boundary = frames.indexOf('\n\n')
+            if (boundary < 0) {
+                const { done, value } = await reader.read()
+                assert.equal(done, false)
+                frames += value
+                continue
+            }
+            const frame = frames.slice(0, boundary)
+            frames = frames.slice(boundary + 2)
+            if (frame.startsWith('event: queue-updated\n')) {
+                return JSON.parse(frame.split('data: ')[1])
+            }
+        }
+    }
+    try {
+        assert.equal((await nextQueueStatus()).paused, false)
+        assert.equal((await request('/api/queue/pause', 'POST')).status, 200)
+        assert.equal((await nextQueueStatus()).paused, true)
+    } finally {
+        await reader.cancel()
+    }
     assert.equal((await (await request('/api/queue')).json()).paused, true)
+    {
+        // 队列暂停时只创建合成任务，不向音源发出请求。
+        const item = {
+            desiredQuality: '320kmp3',
+            song: {
+                platform: 'qqmusic',
+                id: 321,
+                mid: 'batch-fixture',
+                title: 'Batch fixture',
+                artist: 'Test',
+                album: '',
+                qualities: [
+                    { quality: '320kmp3', filename: 'fixture.mp3', size: 100 },
+                ],
+            },
+        }
+        for (const items of [[], Array(51).fill(item)]) {
+            const invalid = await request('/api/tasks/batch', 'POST', items)
+            assert.equal(invalid.status, 400)
+        }
+        const unsupported = {
+            ...item,
+            song: { ...item.song, platform: 'unknown' },
+        }
+        const items = Array(50).fill(item)
+        items[1] = unsupported
+        const batch = await request('/api/tasks/batch', 'POST', items)
+        assert.equal(batch.status, 200)
+        const [created, rejected, ...reused] = await batch.json()
+        assert.equal(typeof rejected.Err, 'string')
+        assert.equal(reused.length, 48)
+        assert.ok(
+            reused.every(
+                (row) =>
+                    row.Ok.outcome === 'existing' &&
+                    row.Ok.task.id === created.Ok.task.id,
+            ),
+        )
+        assert.equal(created.Ok.outcome, 'created')
+        const priority = await request('/api/tasks/control', 'POST', {
+            action: 'prioritize',
+            taskIds: [created.Ok.task.id, created.Ok.task.id, 'missing'],
+        })
+        const priorityResult = await priority.json()
+        assert.equal(priorityResult.succeeded, 1)
+        assert.equal(priorityResult.failed, 1)
+        assert.equal((await (await request('/api/queue')).json()).paused, true)
+        assert.equal(
+            (
+                await request('/api/tasks/control', 'POST', {
+                    action: 'prioritize',
+                    statuses: ['waiting'],
+                })
+            ).status,
+            400,
+        )
+        assert.equal(
+            (
+                await request('/api/tasks/remove', 'POST', {
+                    taskIds: [created.Ok.task.id],
+                    deleteFile: false,
+                })
+            ).status,
+            200,
+        )
+    }
     const retry = await request('/api/tasks/batch-0/retry', 'POST', {
         quality: 'flac',
     })

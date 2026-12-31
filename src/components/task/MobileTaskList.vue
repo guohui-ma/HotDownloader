@@ -11,8 +11,9 @@ import {
     NEllipsis,
     type TagProps,
 } from 'naive-ui'
+import { taskTransferText } from '../../utils/format'
 import type { TaskRecord } from '../../types'
-import { renderActions } from './TaskRowActions'
+import { renderActions, taskErrorText } from './TaskRowActions'
 import type { TaskAction, TaskActionExtra } from './TaskRowActions'
 import AppIcon from '../common/AppIcon.vue'
 
@@ -34,18 +35,7 @@ export default defineComponent({
     },
     emits: ['update:selectedRowKeys', 'action'],
     setup(props, { emit }) {
-        function formatSpeed(bytesPerSec: number): string {
-            if (!bytesPerSec || bytesPerSec <= 0) return ''
-            const units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
-            let unitIndex = 0
-            let value = bytesPerSec
-            while (value >= 1024 && unitIndex < units.length - 1) {
-                value /= 1024
-                unitIndex++
-            }
-            return `${value.toFixed(1)} ${units[unitIndex]}`
-        }
-
+        // 进度百分比
         function progressPercent(task: TaskRecord): number {
             if (task.status === 'completed' || task.status === 'processing')
                 return 100
@@ -108,12 +98,13 @@ export default defineComponent({
                     },
                     task.status === 'interrupted'
                         ? '上次运行中断，等待恢复'
-                        : task.errorMsg || '下载失败',
+                        : taskErrorText(task),
                 )
             }
 
             if (task.status === 'downloading' || task.status === 'paused') {
                 const percent = progressPercent(task)
+                const transfer = taskTransferText(task)
                 return h('div', { class: 'task-card-progress-inline' }, [
                     h(NProgress, {
                         percentage: percent,
@@ -124,11 +115,7 @@ export default defineComponent({
                     h(
                         'span',
                         { class: 'task-card-percent' },
-                        task.status === 'downloading' &&
-                            task.speed &&
-                            task.speed > 0
-                            ? `${percent}% · ${formatSpeed(task.speed)}`
-                            : `${percent}%`,
+                        transfer ? `${percent}% · ${transfer}` : `${percent}%`,
                     ),
                 ])
             }
